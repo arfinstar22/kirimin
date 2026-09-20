@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import Peer from 'simple-peer-light'
-import { sha256Hex } from './sha256'
 import './index.css'
 import { saveReceivedFile, getAllReceivedFiles, getReceivedFile, markDownloaded, deleteReceivedFile } from './storage/fileStore'
 
@@ -12,6 +11,16 @@ const formatSize = (bytes) => {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 const formatSpeed = (bps) => `${formatSize(bps)}/s`
+
+const uint8ToBase64 = (uint8) => {
+  let binary = ''
+  const len = uint8.byteLength
+  const CHUNK = 0x8000
+  for (let i = 0; i < len; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, uint8.subarray(i, Math.min(i + CHUNK, len)))
+  }
+  return btoa(binary)
+}
 
 const generateId = () => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -422,14 +431,15 @@ export default function App() {
       return
     }
 
-    // const receivedChecksum = await sha256Hex(blob) // skip for speed
-    if (import.meta.env.DEV) console.log('[ws-transfer] checksum skipped for speed, saving file...')
+    const blob = new Blob(session.chunks, { type: session.mime || 'application/octet-stream' })
+    session.chunks = []
+    if (import.meta.env.DEV) console.log('[ws-transfer] blob created, saving file...')
     try {
       const fromUser = usersRef.current.find(u => u.id === session.from)?.name || 'Seseorang'
       const savedRecord = await saveReceivedFile({
         name: session.fileName,
         size: session.fileSize,
-        type: 'application/octet-stream',
+        type: session.mime || 'application/octet-stream',
         sender: fromUser,
         blob
       })
@@ -476,6 +486,8 @@ export default function App() {
     const fileSize = message.fileSize
     const checksum = message.checksum
 
+    const mime = message.mime || 'application/octet-stream'
+
     if (completedSessionsRef.current.has(sessionId)) {
       if (import.meta.env.DEV) console.log('[ws-transfer] ignoring duplicate offer for completed session:', sessionId)
       return
@@ -489,6 +501,7 @@ export default function App() {
       from,
       fileName,
       fileSize,
+      mime,
       checksum,
       chunks: [],
       received: 0,
@@ -545,6 +558,7 @@ export default function App() {
       sessionId,
       fileName: file.name,
       fileSize: file.size,
+      mime: file.type || 'application/octet-stream',
       checksum
     }))
 
@@ -609,7 +623,7 @@ export default function App() {
       const chunk = file.slice(offset, offset + chunkSize)
       const buffer = await chunk.arrayBuffer()
       const uint8 = new Uint8Array(buffer)
-      const base64 = btoa(String.fromCharCode(...uint8))
+      const base64 = uint8ToBase64(uint8)
 
       currentSocket.send(JSON.stringify({
         type: 'file-chunk',
@@ -1289,7 +1303,7 @@ export default function App() {
                 state.chunks.push(chunk)
                 state.received += chunk.byteLength
 
-                const totalExpectedChunks = state.size ? Math.ceil(state.size / 16384) : '?'
+                const totalExpectedChunks = state.size ? Math.ceil(state.size / 65536) : '?'
                 if (state.chunks.length === 1 || state.chunks.length % 25 === 0 || (state.size != null && state.received >= state.size)) {
                   console.log(`[FILE] chunk received: ${state.chunks.length}/${totalExpectedChunks}`)
                   console.log(`[FILE] received bytes: ${state.received}/${state.size ?? '?'}`)
@@ -1865,11 +1879,11 @@ export default function App() {
 
           // await new Promise(r => setTimeout(r, 100))
 
-          const chunkSize = 512 * 1024
-          const maxBufferedAmount = 32 * 1024 * 1024
-          const lowThreshold = 8 * 1024 * 1024
+          const chunkSize = 64 * 1024
+          const maxBufferedAmount = 1024 * 1024
+          const lowThreshold = 256 * 1024
           const totalChunks = Math.ceil(file.size / chunkSize) || 1
-          const PROGRESS_UPDATE_BYTES = 1024 * 1024
+          const PROGRESS_UPDATE_BYTES = 512 * 1024
           let offset = 0
           let chunkCount = 0
           let lastProgressUpdate = 0
@@ -1894,7 +1908,7 @@ export default function App() {
             }
 
             const waitForDrain = () => new Promise((resolve) => {
-              if (!peer || peer.destroyed || !peer.connected) {
+              if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
                 resolve()
                 return
               }
@@ -1904,12 +1918,32 @@ export default function App() {
                 resolve()
                 return
               }
-              const onLow = () => resolve()
-              if (activeChan) {
-                activeChan.addEventListener('bufferedamountlow', onLow, { once: true })
-              } else {
+
+              let resolved = false
+              let pollTimer = null
+
+              const onDone = () => {
+                if (resolved) return
+                resolved = true
+                if (pollTimer) clearInterval(pollTimer)
+                if (activeChan) activeChan.removeEventListener('bufferedamountlow', onDone)
                 resolve()
               }
+
+              if (activeChan) {
+                activeChan.addEventListener('bufferedamountlow', onDone, { once: true })
+              }
+
+              pollTimer = setInterval(() => {
+                if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
+                  onDone()
+                  return
+                }
+                const buf = (activeChan && activeChan.bufferedAmount) ?? peer.bufferSize ?? 0
+                if (buf <= lowThreshold) {
+                  onDone()
+                }
+              }, 20)
             })
 
             while (offset < file.size) {
@@ -1922,12 +1956,15 @@ export default function App() {
               await waitForDrain()
               if (senderPeerRef.current !== peer || settled) return
 
-              // Kirim beberapa chunk sekaligus (pipelining) untuk mengisi buffer
-              const batchSize = 4
+              // Pipelining: kirim batch chunk 64KB sebagai ArrayBuffer
+              const batchSize = 8
               for (let i = 0; i < batchSize && offset < file.size; i++) {
                 const chunk = file.slice(offset, offset + chunkSize)
-                peer.send(chunk) // Kirim Blob langsung (no ArrayBuffer copy)
-                offset += chunk.size
+                const buffer = await chunk.arrayBuffer()
+                if (senderPeerRef.current !== peer || settled) return
+
+                peer.send(buffer)
+                offset += buffer.byteLength
                 chunkCount += 1
 
                 if (chunkCount % 50 === 0 || offset >= file.size) {
@@ -1948,9 +1985,13 @@ export default function App() {
             // Tunggu buffer benar-benar kosong sebelum mengirim file-end
             const finalDrain = () => new Promise((resolve) => {
               const check = () => {
+                if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
+                  resolve()
+                  return
+                }
                 const buf = (peer._channel && peer._channel.bufferedAmount) ?? peer.bufferSize ?? 0
-                if (buf === 0 || peer.destroyed) resolve()
-                else setTimeout(check, 10)
+                if (buf === 0) resolve()
+                else setTimeout(check, 15)
               }
               check()
             })
@@ -1972,8 +2013,8 @@ export default function App() {
 
           await sendLoop()
         } catch (err) {
-          if (import.meta.env.DEV) console.error('[send] error:', err)
-          setError('Gagal mengirim berkas.')
+          console.error('[send] error:', err)
+          setError(err?.message ? `Gagal mengirim berkas: ${err.message}` : 'Gagal mengirim berkas.')
           finish(false)
         }
       }
