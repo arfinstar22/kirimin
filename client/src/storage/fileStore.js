@@ -39,8 +39,14 @@ export async function saveReceivedFile({ name, size, type, sender, blob }) {
       downloaded: false
     }
     store.put(record)
-    tx.oncomplete = () => resolve(record)
-    tx.onerror = () => reject(tx.error)
+    tx.oncomplete = () => {
+      db.close()
+      resolve(record)
+    }
+    tx.onabort = tx.onerror = () => {
+      db.close()
+      reject(tx.error || new Error('Penyimpanan dibatalkan.'))
+    }
   })
 }
 

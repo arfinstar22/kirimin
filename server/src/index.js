@@ -320,6 +320,7 @@ export class SignalingRoom {
       sessionId: message.sessionId
     }
     if (typeof message.fileName === 'string') forward.fileName = message.fileName.slice(0, 255)
+    if (typeof message.mime === 'string') forward.mime = message.mime.slice(0, 255)
     if (typeof message.fileSize === 'number') forward.fileSize = message.fileSize
     if (typeof message.checksum === 'string') forward.checksum = message.checksum.slice(0, 128)
     if (typeof message.chunk === 'string') forward.chunk = message.chunk

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import Peer from 'simple-peer-light'
+import { FileTransfers } from './fileTransfers'
 import './index.css'
 import { saveReceivedFile, getAllReceivedFiles, getReceivedFile, markDownloaded, deleteReceivedFile } from './storage/fileStore'
 
@@ -11,16 +12,6 @@ const formatSize = (bytes) => {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 const formatSpeed = (bps) => `${formatSize(bps)}/s`
-
-const uint8ToBase64 = (uint8) => {
-  let binary = ''
-  const len = uint8.byteLength
-  const CHUNK = 0x8000
-  for (let i = 0; i < len; i += CHUNK) {
-    binary += String.fromCharCode.apply(null, uint8.subarray(i, Math.min(i + CHUNK, len)))
-  }
-  return btoa(binary)
-}
 
 const generateId = () => {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -46,11 +37,6 @@ const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' }
 ]
-
-const MAX_PEER_RETRIES = 2
-const PEER_CONNECT_TIMEOUT = 25000
-const WS_CHUNK_SIZE = 256 * 1024
-const WS_TRANSFER_TIMEOUT = 180000
 
 async function logIceStats(peer, label) {
   const pc = peer?._pc
@@ -156,17 +142,6 @@ function attachIceDiagnostics(peer, role) {
       console.log(`[ICE] candidate: type=${type} protocol=${proto} (${role})`)
     })
 
-    // Safe addIceCandidate wrapper to protect simple-peer-light from ERR_ADD_ICE_CANDIDATE destruction
-    const origAddIceCandidate = pc.addIceCandidate.bind(pc)
-    pc.addIceCandidate = async function (candidate) {
-      try {
-        const res = await origAddIceCandidate(candidate)
-        return res
-      } catch (err) {
-        console.warn(`[ICE] non-fatal candidate error ignored (${role}):`, err?.message || err)
-        return Promise.resolve()
-      }
-    }
   } catch (err) {
     console.warn('[WEBRTC] diagnostics attachment failed:', err)
   }
@@ -296,11 +271,7 @@ export default function App() {
   const [wsState, setWsState] = useState('disconnected')
   const [showFileManager, setShowFileManager] = useState(false)
   const [fileSearchQuery, setFileSearchQuery] = useState('')
-  const senderPeerRef = useRef(null)
-  const senderPeerTargetRef = useRef(null)
-  const receiverPeerRef = useRef(null)
-  const receiverPeerSourceRef = useRef(null)
-  const recvStateRef = useRef(null)
+  const transfersRef = useRef(null)
   const usersRef = useRef([])
   const socketRef = useRef(null)
   const wsRef = useRef(null)
@@ -334,11 +305,6 @@ export default function App() {
   const typingTimerRef = useRef(null)
   const typingStateRef = useRef({ active: false, recipientId: null })
   const turnServersRef = useRef([])
-  const pendingIceCandidatesRef = useRef({})
-  const transferCancelRefs = useRef({})
-  const wsTransferSessionsRef = useRef(new Map())
-  const completedSessionsRef = useRef(new Set())
-
   const loadReceivedFiles = useCallback(async () => {
     try {
       const files = await getAllReceivedFiles()
@@ -371,304 +337,6 @@ export default function App() {
       }))
     }
   }, [])
-
-  const handleFileAccept = useCallback((message) => {
-    const sessionId = message.sessionId
-    const session = wsTransferSessionsRef.current.get(sessionId)
-    if (!session || session.type !== 'send') return
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] send accepted:', sessionId)
-    session.accepted = true
-  }, [])
-
-  const handleFileChunk = useCallback((message) => {
-    const sessionId = message.sessionId
-    if (completedSessionsRef.current.has(sessionId)) return
-
-    const session = wsTransferSessionsRef.current.get(sessionId)
-    if (!session || session.type !== 'recv') return
-
-    const elapsed = Date.now() - session.startTime
-    if (elapsed > WS_TRANSFER_TIMEOUT) {
-      if (import.meta.env.DEV) console.error('[ws-transfer] recv timeout')
-      setError('Transfer timeout.')
-      setReceiving(null)
-      wsTransferSessionsRef.current.delete(sessionId)
-      return
-    }
-
-    const chunk = Uint8Array.from(atob(message.chunk), c => c.charCodeAt(0))
-    session.chunks.push(chunk)
-    session.received += chunk.length
-
-    if (session.chunks.length === 1 && import.meta.env.DEV) {
-      console.log('[ws-transfer] first chunk received')
-    }
-
-    setReceiving(prev => prev ? { ...prev, received: session.received, fallback: true } : null)
-  }, [])
-
-  const handleFileComplete = useCallback(async (message) => {
-    const sessionId = message.sessionId
-    if (completedSessionsRef.current.has(sessionId)) return
-
-    const session = wsTransferSessionsRef.current.get(sessionId)
-    if (!session || session.type !== 'recv') return
-
-    completedSessionsRef.current.add(sessionId)
-    if (completedSessionsRef.current.size > 100) {
-      const first = completedSessionsRef.current.values().next().value
-      completedSessionsRef.current.delete(first)
-    }
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] complete received:', sessionId)
-
-    if (session.received !== session.fileSize) {
-      if (import.meta.env.DEV) console.error('[ws-transfer] size mismatch:', session.received, '!==', session.fileSize)
-      setError('Berkas tidak lengkap saat transfer via relay.')
-      setReceiving(null)
-      wsTransferSessionsRef.current.delete(sessionId)
-      return
-    }
-
-    const blob = new Blob(session.chunks, { type: session.mime || 'application/octet-stream' })
-    session.chunks = []
-    if (import.meta.env.DEV) console.log('[ws-transfer] blob created, saving file...')
-    try {
-      const fromUser = usersRef.current.find(u => u.id === session.from)?.name || 'Seseorang'
-      const savedRecord = await saveReceivedFile({
-        name: session.fileName,
-        size: session.fileSize,
-        type: session.mime || 'application/octet-stream',
-        sender: fromUser,
-        blob
-      })
-
-      setReceivedFiles(prev => [savedRecord, ...prev.filter(f => f.id !== savedRecord.id)])
-      await loadReceivedFiles()
-      setShowDownloadPanel(true)
-      setNotify({ type: 'info', message: `Berkas "${session.fileName}" diterima via relay.` })
-      setHistory(h => [{ name: session.fileName, size: session.fileSize, peer: fromUser, time: Date.now(), type: 'received' }, ...h].slice(0, 20))
-      audioRef.current.play().catch(() => {})
-
-      addSystemMessage(session.from, 'received', session.fileName, session.fileSize)
-      if (import.meta.env.DEV) console.log('[ws-transfer] file saved successfully')
-    } catch {
-      setNotify({ type: 'error', message: `Gagal menyimpan berkas "${session.fileName}".` })
-    }
-
-    setReceiving(null)
-    wsTransferSessionsRef.current.delete(sessionId)
-  }, [addSystemMessage, loadReceivedFiles])
-
-  const handleFileError = useCallback((message) => {
-    const sessionId = message.sessionId
-    const session = wsTransferSessionsRef.current.get(sessionId)
-    if (!session) return
-
-    if (import.meta.env.DEV) console.error('[ws-transfer] error:', message.error)
-
-    if (session.type === 'recv') {
-      setReceiving(null)
-    } else if (session.type === 'send') {
-      setSendingFiles(prev => prev.map(f =>
-        f.id === session.fileId ? { ...f, status: 'failed', error: 'Transfer gagal' } : f
-      ))
-    }
-
-    wsTransferSessionsRef.current.delete(sessionId)
-  }, [])
-
-  const handleFileOffer = useCallback((message) => {
-    const sessionId = message.sessionId
-    const from = message.from
-    const fileName = message.fileName
-    const fileSize = message.fileSize
-    const checksum = message.checksum
-
-    const mime = message.mime || 'application/octet-stream'
-
-    if (completedSessionsRef.current.has(sessionId)) {
-      if (import.meta.env.DEV) console.log('[ws-transfer] ignoring duplicate offer for completed session:', sessionId)
-      return
-    }
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] offer received:', sessionId, fileName, fileSize, 'from:', from)
-
-    wsTransferSessionsRef.current.set(sessionId, {
-      type: 'recv',
-      sessionId,
-      from,
-      fileName,
-      fileSize,
-      mime,
-      checksum,
-      chunks: [],
-      received: 0,
-      startTime: Date.now()
-    })
-
-    setReceiving({
-      name: fileName,
-      size: fileSize,
-      received: 0,
-      connected: false,
-      fallback: true
-    })
-
-    const s = socketRef.current
-    if (s && s.readyState === WebSocket.OPEN) {
-      if (import.meta.env.DEV) console.log('[ws-transfer] sending accept for:', sessionId)
-      s.send(JSON.stringify({
-        type: 'file-accept',
-        target: from,
-        sessionId
-      }))
-    }
-  }, [])
-
-  const sendFileViaWebSocket = useCallback(async (file, recipient, fileId) => {
-    const sessionId = generateId()
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] starting via WebSocket relay:', file.name, 'sessionId:', sessionId)
-
-    const checksum = null // skip hash for speed
-
-    wsTransferSessionsRef.current.set(sessionId, {
-      type: 'send',
-      sessionId,
-      file,
-      recipient,
-      fileId,
-      checksum,
-      accepted: false,
-      startTime: Date.now()
-    })
-
-    const s = socketRef.current
-    if (!s || s.readyState !== WebSocket.OPEN) {
-      wsTransferSessionsRef.current.delete(sessionId)
-      throw new Error('WebSocket not connected')
-    }
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] sending offer to:', recipient.id)
-    s.send(JSON.stringify({
-      type: 'file-offer',
-      target: recipient.id,
-      sessionId,
-      fileName: file.name,
-      fileSize: file.size,
-      mime: file.type || 'application/octet-stream',
-      checksum
-    }))
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] waiting for accept...')
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        wsTransferSessionsRef.current.delete(sessionId)
-        reject(new Error('Timeout waiting for accept'))
-      }, 10000)
-
-      const checkAccept = () => {
-        const session = wsTransferSessionsRef.current.get(sessionId)
-        if (!session) {
-          clearTimeout(timeout)
-          reject(new Error('Session cancelled'))
-          return
-        }
-        if (session.accepted) {
-          clearTimeout(timeout)
-          if (import.meta.env.DEV) console.log('[ws-transfer] accept received')
-          resolve()
-        } else {
-          setTimeout(checkAccept, 100)
-        }
-      }
-      checkAccept()
-    })
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] accepted, streaming chunks')
-
-    addSystemMessage(recipient.id, 'sent', file.name, file.size)
-
-    const chunkSize = WS_CHUNK_SIZE
-    let offset = 0
-    const transferStartTime = Date.now()
-    let chunksSent = 0
-
-    while (offset < file.size) {
-      const session = wsTransferSessionsRef.current.get(sessionId)
-      if (!session) {
-        throw new Error('Session cancelled during transfer')
-      }
-
-      const currentSocket = socketRef.current
-      if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) {
-        wsTransferSessionsRef.current.delete(sessionId)
-        throw new Error('WebSocket disconnected during transfer')
-      }
-
-      const elapsed = Date.now() - session.startTime
-      if (elapsed > WS_TRANSFER_TIMEOUT) {
-        wsTransferSessionsRef.current.delete(sessionId)
-        throw new Error('Transfer timeout')
-      }
-
-      // Backpressure: wait if WebSocket buffer is high
-      const maxWsBuffered = 4 * 1024 * 1024
-      while (currentSocket.bufferedAmount > maxWsBuffered) {
-        await new Promise(r => setTimeout(r, 5))
-      }
-
-      const chunk = file.slice(offset, offset + chunkSize)
-      const buffer = await chunk.arrayBuffer()
-      const uint8 = new Uint8Array(buffer)
-      const base64 = uint8ToBase64(uint8)
-
-      currentSocket.send(JSON.stringify({
-        type: 'file-chunk',
-        target: recipient.id,
-        sessionId,
-        chunk: base64
-      }))
-
-      offset += buffer.byteLength
-      chunksSent += 1
-
-      if (chunksSent === 1 && import.meta.env.DEV) {
-        console.log('[ws-transfer] first chunk sent')
-      }
-
-      const transferElapsed = (Date.now() - transferStartTime) / 1000
-      const speed = transferElapsed > 0 ? offset / transferElapsed : 0
-
-      setSendingFiles(prev => prev.map(f =>
-        f.id === fileId ? { ...f, sent: offset, speed, status: 'sending', fallback: true } : f
-      ))
-
-      await new Promise(r => setTimeout(r, 10))
-    }
-
-    const finalSocket = socketRef.current
-    if (!finalSocket || finalSocket.readyState !== WebSocket.OPEN) {
-      wsTransferSessionsRef.current.delete(sessionId)
-      throw new Error('WebSocket disconnected before complete')
-    }
-
-    if (import.meta.env.DEV) console.log('[ws-transfer] all chunks sent, sending complete')
-    finalSocket.send(JSON.stringify({
-      type: 'file-complete',
-      target: recipient.id,
-      sessionId
-    }))
-
-    setHistory(h => [{ name: file.name, size: file.size, peer: recipient.name, time: Date.now(), type: 'sent' }, ...h].slice(0, 20))
-    setNotify({ type: 'success', message: `Berkas "${file.name}" terkirim via relay ke ${recipient.name}` })
-
-    wsTransferSessionsRef.current.delete(sessionId)
-    if (import.meta.env.DEV) console.log('[ws-transfer] transfer complete')
-  }, [addSystemMessage])
-
 
   const fetchTurnServers = useCallback(async () => {
     try {
@@ -740,26 +408,6 @@ export default function App() {
       isTyping
     }))
   }, [chatOpen])
-
-  const handleFileOfferRef = useRef(handleFileOffer)
-  const handleFileAcceptRef = useRef(handleFileAccept)
-  const handleFileChunkRef = useRef(handleFileChunk)
-  const handleFileCompleteRef = useRef(handleFileComplete)
-  const handleFileErrorRef = useRef(handleFileError)
-  const getPeerConfigRef = useRef(getPeerConfig)
-  const addSystemMessageRef = useRef(addSystemMessage)
-  const loadReceivedFilesRef = useRef(loadReceivedFiles)
-
-  useEffect(() => {
-    handleFileOfferRef.current = handleFileOffer
-    handleFileAcceptRef.current = handleFileAccept
-    handleFileChunkRef.current = handleFileChunk
-    handleFileCompleteRef.current = handleFileComplete
-    handleFileErrorRef.current = handleFileError
-    getPeerConfigRef.current = getPeerConfig
-    addSystemMessageRef.current = addSystemMessage
-    loadReceivedFilesRef.current = loadReceivedFiles
-  })
 
   const stopTyping = useCallback(() => {
     const state = typingStateRef.current
@@ -933,23 +581,37 @@ export default function App() {
   }, [name])
 
   useEffect(() => {
-    socketIdRef.current = socketId
-  }, [socketId])
-
-  useEffect(() => {
     if (!joined) return
 
     const MAX_RECONNECT_DELAY = 30000
     const BASE_DELAY = 1000
-    let receiverConnectTimeout = null
-    let receiverCompleted = false
-
-    const clearReceiverConnectTimeout = () => {
-      if (receiverConnectTimeout) {
-        clearTimeout(receiverConnectTimeout)
-        receiverConnectTimeout = null
+    const queue = fileQueueRef.current
+    const transfers = new FileTransfers({
+      getSocket: () => socketRef.current,
+      createPeer: initiator => {
+        const peer = new Peer(getPeerConfig(initiator))
+        attachIceDiagnostics(peer, initiator ? 'sender' : 'receiver')
+        return peer
+      },
+      nameOf: id => usersRef.current.find(user => user.id === id)?.name || 'Seseorang',
+      save: saveReceivedFile,
+      progress: (session, info) => {
+        if (transfersRef.current !== transfers) return
+        if (info) setReceiving({ ...info, session })
+        else setReceiving(current => current?.session === session ? null : current)
+      },
+      receiveError: message => setError(message),
+      received: (record, from) => {
+        if (transfersRef.current !== transfers) return
+        setReceivedFiles(prev => [record, ...prev.filter(item => item.id !== record.id)])
+        setShowDownloadPanel(true)
+        setNotify({ type: 'info', message: `Berkas "${record.name}" diterima.` })
+        setHistory(prev => [{ name: record.name, size: record.size, peer: record.sender, time: Date.now(), type: 'received' }, ...prev].slice(0, 20))
+        addSystemMessage(from, 'received', record.name, record.size)
+        audioRef.current.play().catch(() => {})
       }
-    }
+    })
+    transfersRef.current = transfers
 
     const scheduleReconnect = () => {
       if (!shouldReconnectRef.current || forceLogoutReceivedRef.current) return
@@ -980,6 +642,13 @@ export default function App() {
 
       socketRef.current = null
       wsRef.current = null
+
+      transfers.socketClosed()
+      usersRef.current = []
+      socketIdRef.current = null
+      setSocketId(null)
+      setSelected(null)
+      setUsers([])
 
       if (event?.code === 4001 || event?.code === 4000) {
         setWsState('disconnected')
@@ -1050,16 +719,13 @@ export default function App() {
 
         if (message.type === 'registered') {
           console.log('[WS] registered:', message.id)
+          socketIdRef.current = message.id
           setSocketId(message.id)
         } else if (message.type === 'users') {
-          const currentSocketId = socketIdRef.current
-          const currentName = nameRef.current
-
-          if (import.meta.env.DEV) console.log('[ws] users:', message.users.map(u => u.name))
-          usersRef.current = message.users || []
-          const myId = currentSocketId || message.users.find(u => u.name === currentName)?.id
-          if (myId) setSocketId(myId)
-          setUsers(message.users.filter((u) => u.id !== (myId || currentSocketId)))
+          const online = message.users || []
+          usersRef.current = online
+          setUsers(online.filter(user => user.id !== socketIdRef.current))
+          setSelected(current => online.find(user => user.id === current?.id) || null)
         } else if (message.type === 'typing') {
           const fromId = message.from
           const fromName = message.fromName
@@ -1097,300 +763,7 @@ export default function App() {
 
           return
         } else if (message.type === 'offer' || message.type === 'answer' || message.type === 'ice-candidate') {
-          const from = message.from
-          const signal = message.data
-          const fromUser = usersRef.current.find(u => u.id === from)?.name || 'Seseorang'
-          console.log(`[WEBRTC] signal received: ${message.type} from ${fromUser}`)
-
-          try {
-            if (message.type === 'answer') {
-              if (senderPeerRef.current && !senderPeerRef.current.destroyed && senderPeerTargetRef.current === from) {
-                console.log(`[WEBRTC] routing answer to sender peer`)
-                senderPeerRef.current.signal(signal)
-              }
-              return
-            }
-
-            if (message.type === 'ice-candidate') {
-              if (receiverPeerRef.current && !receiverPeerRef.current.destroyed && receiverPeerSourceRef.current === from) {
-                console.log('[ICE] candidate received: routed to receiver peer')
-                try { receiverPeerRef.current.signal(signal) } catch { /* ignore */ }
-                return
-              }
-              if (senderPeerRef.current && !senderPeerRef.current.destroyed && senderPeerTargetRef.current === from) {
-                console.log('[ICE] candidate received: routed to sender peer')
-                try { senderPeerRef.current.signal(signal) } catch { /* ignore */ }
-                return
-              }
-              if (from) {
-                console.log('[ICE] candidate received: queued for', from)
-                const queue = pendingIceCandidatesRef.current[from] || []
-                queue.push(signal)
-                pendingIceCandidatesRef.current[from] = queue
-              }
-              return
-            }
-
-            if (receiverPeerRef.current) {
-              clearReceiverConnectTimeout()
-              receiverPeerRef.current.destroy()
-              receiverPeerRef.current = null
-              receiverPeerSourceRef.current = null
-            }
-
-            console.log(`[WEBRTC] creating peer (receiver) for ${fromUser}`)
-            console.log('[FILE] incoming transfer')
-            console.log('[WEBRTC] peer connection created')
-            const peer = new Peer(getPeerConfigRef.current(false))
-            receiverPeerRef.current = peer
-            receiverPeerSourceRef.current = from
-            attachIceDiagnostics(peer, 'receiver')
-
-            let receiverDisconnectTimer = null
-            const clearReceiverDisconnectTimer = () => {
-              if (receiverDisconnectTimer) {
-                clearTimeout(receiverDisconnectTimer)
-                receiverDisconnectTimer = null
-              }
-            }
-
-            const failReceiverPeer = (reason) => {
-              if (receiverPeerRef.current !== peer || peer.destroyed) return
-              console.warn('[WEBRTC] receiver peer failed:', reason)
-              clearReceiverConnectTimeout()
-              clearReceiverDisconnectTimer()
-              delete pendingIceCandidatesRef.current[from]
-              receiverPeerRef.current = null
-              receiverPeerSourceRef.current = null
-              peer.destroy()
-              if (!recvStateRef.current) {
-                setError('Koneksi P2P langsung gagal. Perangkat mungkin berada di jaringan yang membatasi koneksi langsung.')
-              }
-            }
-
-            let receiverConnected = false
-            const onReceiverConnect = () => {
-              if (receiverConnected || receiverPeerRef.current !== peer || peer.destroyed) return
-              receiverConnected = true
-              clearReceiverConnectTimeout()
-              console.log('[WEBRTC] peer connected')
-              console.log('[FILE] data channel OPEN')
-              setReceiving(r => r ? { ...r, connected: true } : r)
-              setError(null)
-            }
-
-            peer.on('connect', onReceiverConnect)
-
-            const pcRecv = peer._pc
-            if (pcRecv) {
-              pcRecv.addEventListener('datachannel', (e) => {
-                if (e.channel) {
-                  if (e.channel.readyState === 'open') {
-                    onReceiverConnect()
-                  } else {
-                    e.channel.addEventListener('open', onReceiverConnect, { once: true })
-                  }
-                }
-              })
-
-              pcRecv.addEventListener('iceconnectionstatechange', () => {
-                const state = pcRecv.iceConnectionState
-                if (receiverPeerRef.current !== peer || peer.destroyed) return
-                if (state === 'connected' || state === 'completed') {
-                  clearReceiverDisconnectTimer()
-                  if (peer._channel?.readyState === 'open') {
-                    onReceiverConnect()
-                  }
-                } else if (state === 'disconnected') {
-                  console.log('[ICE] disconnected, waiting 7s grace period for recovery...')
-                  clearReceiverDisconnectTimer()
-                  receiverDisconnectTimer = setTimeout(() => {
-                    if (receiverPeerRef.current === peer && !peer.destroyed && pcRecv.iceConnectionState === 'disconnected') {
-                      console.log('[ICE] Disconnect grace period expired without recovery')
-                      failReceiverPeer('ice-disconnected-timeout')
-                    }
-                  }, 7000)
-                } else if (state === 'failed') {
-                  clearReceiverDisconnectTimer()
-                  failReceiverPeer('ice-failed')
-                }
-              })
-
-              if (typeof pcRecv.connectionState === 'string') {
-                pcRecv.addEventListener('connectionstatechange', () => {
-                  if (pcRecv.connectionState === 'connected' && peer._channel?.readyState === 'open') {
-                    onReceiverConnect()
-                  }
-                })
-              }
-            }
-
-            peer.on('signal', (answer) => {
-              if (receiverPeerRef.current !== peer || peer.destroyed) return
-              const s = socketRef.current
-              if (s && s.readyState === WebSocket.OPEN) {
-                const type = answer.type === 'candidate' ? 'ice-candidate' : (answer.type || 'ice-candidate')
-                console.log(`[WEBRTC] signal sent: ${type} to ${fromUser}`)
-                if (type === 'ice-candidate') {
-                  console.log(`[ICE] candidate sent: to ${fromUser}`)
-                }
-                s.send(JSON.stringify({ type, target: from, data: answer }))
-              }
-            })
-
-              const handleReceiverData = (data) => {
-              if (receiverPeerRef.current !== peer || peer.destroyed) return
-
-              if (typeof data === 'string') {
-                console.log('[FILE] data event type: string')
-                try {
-                  const msg = JSON.parse(data)
-                  if (msg.type === 'file-meta') {
-                    console.log('[FILE] metadata received')
-                    const pending = recvStateRef.current?.pendingChunks || []
-                    recvStateRef.current = {
-                      name: msg.name,
-                      size: msg.size,
-                      mime: msg.mime || 'application/octet-stream',
-                      checksum: msg.checksum,
-                      fromName: msg.senderName || fromUser,
-                      fromId: msg.senderId || from,
-                      received: 0,
-                      chunks: [...pending],
-                      startTime: Date.now(),
-                      speed: 0,
-                      connected: true,
-                      complete: false,
-                      finalized: false
-                    }
-                    pending.forEach(chunk => {
-                      recvStateRef.current.received += chunk.byteLength
-                    })
-                    setReceiving({ ...recvStateRef.current })
-                    return
-                  }
-                  if (msg.type === 'file-end') {
-                    console.log('[FILE] file-end received')
-                    if (recvStateRef.current) {
-                      recvStateRef.current.complete = true
-                      if (recvStateRef.current.received >= recvStateRef.current.size) {
-                        console.log('[FILE] all chunks received')
-                        finalizeTransfer()
-                      }
-                    }
-                    return
-                  }
-                } catch (err) {
-                  console.warn('[FILE] error parsing text message:', err)
-                }
-                return
-              }
-
-              if (data instanceof ArrayBuffer || data instanceof Uint8Array || ArrayBuffer.isView(data)) {
-                console.log('[FILE] data event type: binary')
-                const chunk = data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-                if (!recvStateRef.current) {
-                  recvStateRef.current = {
-                    pendingChunks: [chunk],
-                    name: null, size: null, mime: null, checksum: null,
-                    fromName: fromUser, fromId: from, received: chunk.byteLength, chunks: [],
-                    startTime: Date.now(), speed: 0, connected: true, complete: false, finalized: false
-                  }
-                  return
-                }
-
-                const state = recvStateRef.current
-                state.chunks.push(chunk)
-                state.received += chunk.byteLength
-
-                const totalExpectedChunks = state.size ? Math.ceil(state.size / 65536) : '?'
-                if (state.chunks.length === 1 || state.chunks.length % 25 === 0 || (state.size != null && state.received >= state.size)) {
-                  console.log(`[FILE] chunk received: ${state.chunks.length}/${totalExpectedChunks}`)
-                  console.log(`[FILE] received bytes: ${state.received}/${state.size ?? '?'}`)
-                }
-
-                const elapsed = (Date.now() - state.startTime) / 1000
-                state.speed = elapsed > 0 ? state.received / elapsed : 0
-
-                const RECEIVER_PROGRESS_UPDATE_BYTES = 512 * 1024
-                const lastUpdate = state.lastProgressUpdate || 0
-                if (state.received - lastUpdate >= RECEIVER_PROGRESS_UPDATE_BYTES || (state.size != null && state.received >= state.size) || state.complete) {
-                  state.lastProgressUpdate = state.received
-                  setReceiving({ ...state })
-                }
-
-                if (state.size != null && state.received >= state.size && state.complete) {
-                  console.log('[FILE] all chunks received')
-                  finalizeTransfer()
-                }
-              }
-            }
-
-            // Jalur utama simple-peer.
-            // Jangan memasang native message listener pada peer._channel
-            // karena simple-peer sudah membaca channel tersebut. Listener
-            // tambahan akan membuat setiap chunk diproses dua kali.
-            peer.on('data', handleReceiverData)
-
-              peer.on('error', (err) => {
-                const errCode = err?.code || err?.name || 'unknown'
-                console.warn('[WEBRTC] peer error (receiver):', errCode)
-                if (receiverCompleted || recvStateRef.current?.finalized) return
-                clearReceiverConnectTimeout()
-                delete pendingIceCandidatesRef.current[from]
-                if (receiverPeerRef.current === peer) {
-                  try { receiverPeerRef.current.destroy() } catch { /* ignore */ }
-                  receiverPeerRef.current = null
-                  receiverPeerSourceRef.current = null
-                }
-                if (recvStateRef.current && !recvStateRef.current.finalized) {
-                  setError('Transfer terputus. Berkas mungkin tidak lengkap.')
-                  recvStateRef.current = null
-                  setReceiving(null)
-                } else if (!receiverCompleted) {
-                  setError('Koneksi P2P langsung gagal. Perangkat mungkin berada di jaringan yang membatasi koneksi langsung.')
-                }
-              })
-
-              peer.on('close', () => {
-                console.log('[WEBRTC] peer closed (receiver)')
-                if (receiverCompleted || recvStateRef.current?.finalized) return
-                if (receiverPeerRef.current !== peer) return
-                delete pendingIceCandidatesRef.current[from]
-                if (recvStateRef.current && !recvStateRef.current.finalized) {
-                  setError('Transfer terputus. Berkas mungkin tidak lengkap.')
-                  recvStateRef.current = null
-                  setReceiving(null)
-                }
-                receiverPeerRef.current = null
-                receiverPeerSourceRef.current = null
-              })
-
-              clearReceiverConnectTimeout()
-              receiverConnectTimeout = setTimeout(() => {
-                failReceiverPeer('timeout')
-              }, PEER_CONNECT_TIMEOUT)
-
-            if (receiverPeerRef.current && !receiverPeerRef.current.destroyed) {
-              receiverPeerRef.current.signal(signal)
-              const pending = pendingIceCandidatesRef.current[from]
-              if (pending && pending.length > 0) {
-                if (import.meta.env.DEV) console.log('[signal] flushing', pending.length, 'pending ICE candidates from', from, '→ receiver')
-                pending.forEach(cand => {
-                  try {
-                    if (receiverPeerRef.current && !receiverPeerRef.current.destroyed) {
-                      receiverPeerRef.current.signal(cand)
-                    }
-                  } catch { /* ignore */ }
-                })
-                delete pendingIceCandidatesRef.current[from]
-              }
-            } else if (!receiverPeerRef.current && !recvStateRef.current && !receiverCompleted) {
-              // receiver not created yet (should not happen)
-            }
-          } catch (err) {
-            if (import.meta.env.DEV) console.error('[signal] error:', err)
-          }
+          transfers.handleSignal(message)
         } else if (message.type === 'error') {
           if (import.meta.env.DEV) console.error('[ws] error:', message.message)
           setError(message.message)
@@ -1437,20 +810,8 @@ export default function App() {
               [senderId]: (prev[senderId] || 0) + 1
             }))
           }
-        } else if (message.type === 'file-offer') {
-          if (import.meta.env.DEV) console.log('[ws-transfer] file-offer from:', message.from)
-          handleFileOfferRef.current(message)
-        } else if (message.type === 'file-accept') {
-          if (import.meta.env.DEV) console.log('[ws-transfer] file-accept from:', message.from)
-          handleFileAcceptRef.current(message)
-        } else if (message.type === 'file-chunk') {
-          handleFileChunkRef.current(message)
-        } else if (message.type === 'file-complete') {
-          if (import.meta.env.DEV) console.log('[ws-transfer] file-complete from:', message.from)
-          handleFileCompleteRef.current(message)
-        } else if (message.type === 'file-error') {
-          if (import.meta.env.DEV) console.log('[ws-transfer] file-error from:', message.from)
-          handleFileErrorRef.current(message)
+        } else if (message.type.startsWith('file-')) {
+          transfers.handleRelay(message)
         }
       }
 
@@ -1462,82 +823,6 @@ export default function App() {
       ws.onerror = (err) => {
         console.warn('[WS] error:', err?.message || 'WebSocket encountered an error')
       }
-    }
-
-    const finalizeTransfer = async () => {
-      const state = recvStateRef.current
-      if (!state || state.finalized) return
-      state.finalized = true
-      receiverCompleted = true
-      console.log('[FILE] finalize started')
-      if (import.meta.env.DEV) console.log('[file-recv] finalizing, total:', state.received, 'expected:', state.size)
-
-      if (state.size != null && state.received !== state.size) {
-        if (import.meta.env.DEV) console.error('[file-recv] size mismatch:', state.received, '!==', state.size)
-        setError('Berkas tidak lengkap saat transfer. Pengiriman dibatalkan.')
-        recvStateRef.current = null
-        setReceiving(null)
-        return
-      }
-
-      const blob = new Blob(state.chunks, { type: state.mime })
-      state.chunks = []
-      console.log('[FILE] blob created')
-      // const receivedChecksum = await sha256Hex(blob) // skip checksum for speed
-      if (import.meta.env.DEV) console.log('[file-recv] checksum skipped for speed')
-      if (state.checksum) console.log('[file-recv] checksum ignored for speed')
-
-      try {
-        const savedRecord = await saveReceivedFile({
-          name: state.name,
-          size: state.size,
-          type: state.mime,
-          sender: state.fromName,
-          blob
-        })
-        setReceivedFiles(prev => {
-          const next = [savedRecord, ...prev.filter(f => f.id !== savedRecord.id)]
-          return next
-        })
-        await loadReceivedFilesRef.current()
-        setShowDownloadPanel(true)
-        console.log('[FILE] file saved')
-
-        // Send ACK back to sender over DataChannel before cleanup
-        if (receiverPeerRef.current && !receiverPeerRef.current.destroyed) {
-          try {
-            receiverPeerRef.current.send(JSON.stringify({ type: 'file-ack' }))
-            console.log('[FILE] ACK sent')
-          } catch { /* ignore */ }
-        }
-
-        console.log('[FILE] finalize completed')
-        console.log('[FILE] transfer completed')
-        setNotify({ type: 'info', message: `Berkas "${state.name}" diterima. Tersimpan di notifikasi.` })
-        setHistory(h => [{ name: state.name, size: state.size, peer: state.fromName, time: Date.now(), type: 'received' }, ...h].slice(0, 20))
-        audioRef.current.play().catch(() => {})
-
-        const senderId = state.fromId || receiverPeerSourceRef.current
-        if (senderId) {
-          addSystemMessageRef.current(senderId, 'received', state.name, state.size)
-        }
-      } catch {
-        setNotify({ type: 'error', message: `Gagal menyimpan berkas "${state.name}".` })
-      }
-
-      setReceiving(null)
-      setTimeout(() => {
-        if (receiverPeerRef.current) {
-          try {
-            receiverPeerRef.current.destroy()
-          } catch { /* ignore */ }
-          receiverPeerRef.current = null
-          receiverPeerSourceRef.current = null
-        }
-        const finalSenderId = state.fromId
-        if (finalSenderId) delete pendingIceCandidatesRef.current[finalSenderId]
-        recvStateRef.current = null
-      }, 1500)
     }
 
     const handleOnline = () => {
@@ -1572,18 +857,12 @@ export default function App() {
         reconnectTimerRef.current = null
       }
 
-      clearReceiverConnectTimeout()
-
-      if (senderPeerRef.current) {
-        senderPeerRef.current.destroy()
-        senderPeerRef.current = null
-        senderPeerTargetRef.current = null
-      }
-      if (receiverPeerRef.current) {
-        receiverPeerRef.current.destroy()
-        receiverPeerRef.current = null
-        receiverPeerSourceRef.current = null
-      }
+      transfersRef.current = null
+      queue.length = 0
+      transfers.dispose()
+      setSendingFiles([])
+      setReceiving(null)
+      setSelected(null)
 
       const ws = socketRef.current
       if (ws) {
@@ -1598,7 +877,7 @@ export default function App() {
       socketRef.current = null
       wsRef.current = null
     }
-  }, [joined])
+  }, [joined, getPeerConfig, addSystemMessage])
 
   useEffect(() => {
     const urls = urlCacheRef.current
@@ -1639,478 +918,10 @@ export default function App() {
     setJoined(true)
   }
 
-  const cancelFile = useCallback((fileId) => {
-    const cancel = transferCancelRefs.current[fileId]
-    if (cancel) {
-      cancel()
-      delete transferCancelRefs.current[fileId]
-    }
-    setSendingFiles(prev => prev.map(f =>
-      f.id === fileId ? { ...f, status: 'cancelled' } : f
-    ))
+  const cancelFile = useCallback(id => {
+    transfersRef.current?.cancel(id)
+    setSendingFiles(prev => prev.filter(item => item.id !== id))
   }, [])
-
-  const sendFile = useCallback((fileId, file, recipient) => new Promise((resolve) => {
-    if (!file || !recipient || !fileId) {
-      resolve()
-      return
-    }
-
-    let settled = false
-
-    transferCancelRefs.current[fileId] = () => {
-      if (settled) return
-      settled = true
-      clearConnectTimeout()
-      clearDisconnectTimer()
-      clearRetryTimer()
-      if (senderPeerRef.current) {
-        senderPeerRef.current.destroy()
-        senderPeerRef.current = null
-        senderPeerTargetRef.current = null
-      }
-      resolve()
-    }
-
-    if (senderPeerRef.current) {
-      senderPeerRef.current.destroy()
-      senderPeerRef.current = null
-      senderPeerTargetRef.current = null
-    }
-
-    setSendingFiles(prev => prev.map(f =>
-      f.id === fileId ? { ...f, status: 'connecting', startTime: Date.now() } : f
-    ))
-    setError(null)
-
-    let connectTimeout = null
-    let retryCount = 0
-    let activePeer = null
-    let connected = false
-    let transferDone = false
-    let transferStarted = false
-    let disconnectTimer = null
-    let retryTimer = null
-    let isRetrying = false
-
-    const clearRetryTimer = () => {
-      if (retryTimer) {
-        clearTimeout(retryTimer)
-        retryTimer = null
-      }
-    }
-
-    const clearDisconnectTimer = () => {
-      if (disconnectTimer) {
-        clearTimeout(disconnectTimer)
-        disconnectTimer = null
-      }
-    }
-
-    const clearConnectTimeout = () => {
-      if (connectTimeout) {
-        clearTimeout(connectTimeout)
-        connectTimeout = null
-      }
-    }
-
-    const cleanupPeer = (peer) => {
-      clearConnectTimeout()
-      clearDisconnectTimer()
-      clearRetryTimer()
-      if (senderPeerRef.current === peer) {
-        delete pendingIceCandidatesRef.current[recipient.id]
-        senderPeerRef.current = null
-        senderPeerTargetRef.current = null
-      }
-      if (peer && !peer.destroyed) peer.destroy()
-    }
-
-    const finish = (success) => {
-      if (settled) return
-      settled = true
-      clearConnectTimeout()
-      clearDisconnectTimer()
-      clearRetryTimer()
-      if (activePeer) cleanupPeer(activePeer)
-
-      if (success) {
-        setSendingFiles(prev => prev.map(f =>
-          f.id === fileId ? { ...f, status: 'completed', sent: f.size } : f
-        ))
-        setTimeout(() => {
-          setSendingFiles(prev => prev.filter(f => f.id !== fileId))
-        }, 2000)
-      } else {
-        setSendingFiles(prev => prev.map(f =>
-          f.id === fileId ? { ...f, status: 'failed', error: 'Transfer failed' } : f
-        ))
-      }
-
-      resolve(success)
-    }
-
-    const failBeforeConnect = async (peer, reason) => {
-      if (import.meta.env.DEV) console.log(`[WebRTC] failBeforeConnect (${reason}), attempt ${retryCount + 1}/${MAX_PEER_RETRIES + 1}`)
-      
-      if (senderPeerRef.current !== peer || settled || connected || transferStarted || isRetrying) {
-        return
-      }
-      isRetrying = true
-
-      cleanupPeer(peer)
-
-      if (retryCount < MAX_PEER_RETRIES) {
-        retryCount += 1
-        if (import.meta.env.DEV) console.log(`[WebRTC] [sender] retry attempt ${retryCount + 1}/${MAX_PEER_RETRIES + 1} starting in 1000ms...`)
-        setSendingFiles(prev => prev.map(f =>
-          f.id === fileId ? { ...f, status: 'connecting', attempt: retryCount + 1 } : f
-        ))
-        clearRetryTimer()
-        retryTimer = setTimeout(() => {
-          retryTimer = null
-          isRetrying = false
-          if (!settled && !connected && !transferStarted) {
-            createPeerWithTimeout()
-          }
-        }, 1000)
-        return
-      }
-      
-      isRetrying = false
-      if (import.meta.env.DEV) console.log('[WebRTC] [sender] retry attempts exhausted, switching to fallback')
-      setError(null)
-      setSendingFiles(prev => prev.map(f =>
-        f.id === fileId ? { ...f, status: 'sending', connected: false, fallback: true } : f
-      ))
-      try {
-        const wsState = socketRef.current?.readyState
-        const wsStateStr = wsState === WebSocket.OPEN ? 'OPEN' : wsState === WebSocket.CONNECTING ? 'CONNECTING' : wsState === WebSocket.CLOSING ? 'CLOSING' : wsState === WebSocket.CLOSED ? 'CLOSED' : 'UNKNOWN'
-        if (import.meta.env.DEV) console.log(`[ws-transfer] fallback started, socket readyState: ${wsState} (${wsStateStr})`)
-        
-        await sendFileViaWebSocket(file, recipient, fileId)
-        if (import.meta.env.DEV) console.log('[ws-transfer] fallback completed successfully')
-        finish(true)
-      } catch (err) {
-        if (import.meta.env.DEV) console.error('[file-send] WebSocket fallback FAILED:', err.message || err)
-        setError('Transfer gagal. Koneksi antar perangkat tidak dapat dibuat.')
-        finish(false)
-      }
-    }
-
-    const createPeerWithTimeout = () => {
-      if (settled || connected || transferStarted) {
-        return
-      }
-      isRetrying = false
-      if (import.meta.env.DEV) console.log(`[WebRTC] attempt ${retryCount + 1}/${MAX_PEER_RETRIES + 1} for file ${file.name}`)
-      console.log('[FILE] preparing transfer')
-      console.log('[FILE] target:', recipient.name || recipient.id)
-      
-      const peer = new Peer(getPeerConfig(true))
-      activePeer = peer
-      senderPeerRef.current = peer
-      senderPeerTargetRef.current = recipient.id
-      
-      console.log('[FILE] peer connection created')
-      console.log('[FILE] data channel created')
-      console.log('[FILE] data channel state:', peer._channel?.readyState || 'connecting')
-      if (import.meta.env.DEV) console.log('[file-send] peer created, attaching diagnostics')
-      attachIceDiagnostics(peer, 'sender')
-
-      const pending = pendingIceCandidatesRef.current[recipient.id]
-      if (pending && pending.length > 0) {
-        if (import.meta.env.DEV) console.log('[signal] flushing', pending.length, 'pending ICE candidates for sender from', recipient.id)
-        pending.forEach(cand => {
-          try {
-            if (senderPeerRef.current && !senderPeerRef.current.destroyed) {
-              senderPeerRef.current.signal(cand)
-            }
-          } catch { /* ignore */ }
-        })
-        delete pendingIceCandidatesRef.current[recipient.id]
-      }
-
-      peer.on('signal', (signal) => {
-        if (senderPeerRef.current !== peer || peer.destroyed) return
-        if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-          const type = signal.type === 'candidate' ? 'ice-candidate' : (signal.type || 'ice-candidate')
-          console.log(`[WEBRTC] signal sent: ${type} to ${recipient.name || recipient.id}`)
-          if (type === 'ice-candidate') {
-            console.log(`[ICE] candidate sent: to ${recipient.name || recipient.id}`)
-          }
-          socketRef.current.send(JSON.stringify({ type, target: recipient.id, data: signal }))
-        }
-      })
-
-      let transferInitiated = false
-
-      const startTransfer = async () => {
-        if (transferInitiated || senderPeerRef.current !== peer || peer.destroyed || settled) return
-
-        const channel = peer._channel
-        const isChannelOpen = channel && channel.readyState === 'open'
-        if (!isChannelOpen && !peer.connected) {
-          return
-        }
-
-        transferInitiated = true
-        connected = true
-        clearConnectTimeout()
-
-        console.log('[WEBRTC] peer connected')
-        console.log('[FILE] data channel OPEN')
-        console.log(`[FILE] data channel readyState: ${channel?.readyState || 'open'}`)
-        setSendingFiles(prev => prev.map(f =>
-          f.id === fileId ? { ...f, connected: true, status: 'sending' } : f
-        ))
-
-        try {
-          // const checksum = await sha256Hex(file)
-          const checksum = null // skip hash for speed
-          if (import.meta.env.DEV) console.log('[file-send] checksum skipped for speed, sending meta...')
-          const meta = JSON.stringify({ type: 'file-meta', name: file.name, size: file.size, mime: file.type, checksum, senderName: nameRef.current, senderId: socketIdRef.current })
-          peer.send(meta)
-          console.log('[FILE] metadata sent')
-          transferStarted = true
-          if (import.meta.env.DEV) console.log('[file-send] meta sent, starting chunk loop...')
-
-          addSystemMessage(recipient.id, 'sent', file.name, file.size)
-
-          // await new Promise(r => setTimeout(r, 100))
-
-          const chunkSize = 64 * 1024
-          const maxBufferedAmount = 1024 * 1024
-          const lowThreshold = 256 * 1024
-          const totalChunks = Math.ceil(file.size / chunkSize) || 1
-          const PROGRESS_UPDATE_BYTES = 512 * 1024
-          let offset = 0
-          let chunkCount = 0
-          let lastProgressUpdate = 0
-          const startTime = Date.now()
-
-          peer.on('data', (data) => {
-            if (typeof data === 'string') {
-              try {
-                const msg = JSON.parse(data)
-                if (msg.type === 'file-ack') {
-                  console.log('[FILE] receiver ACK received, transfer finalized successfully')
-                  finish(true)
-                }
-              } catch { /* ignore */ }
-            }
-          })
-
-          const sendLoop = async () => {
-            const currentChan = peer._channel
-            if (currentChan && typeof currentChan.bufferedAmountLowThreshold === 'number') {
-              currentChan.bufferedAmountLowThreshold = lowThreshold
-            }
-
-            const waitForDrain = () => new Promise((resolve) => {
-              if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
-                resolve()
-                return
-              }
-              const activeChan = peer._channel
-              const currentBuf = (activeChan && activeChan.bufferedAmount) ?? peer.bufferSize ?? 0
-              if (currentBuf <= maxBufferedAmount) {
-                resolve()
-                return
-              }
-
-              let resolved = false
-              let pollTimer = null
-
-              const onDone = () => {
-                if (resolved) return
-                resolved = true
-                if (pollTimer) clearInterval(pollTimer)
-                if (activeChan) activeChan.removeEventListener('bufferedamountlow', onDone)
-                resolve()
-              }
-
-              if (activeChan) {
-                activeChan.addEventListener('bufferedamountlow', onDone, { once: true })
-              }
-
-              pollTimer = setInterval(() => {
-                if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
-                  onDone()
-                  return
-                }
-                const buf = (activeChan && activeChan.bufferedAmount) ?? peer.bufferSize ?? 0
-                if (buf <= lowThreshold) {
-                  onDone()
-                }
-              }, 20)
-            })
-
-            while (offset < file.size) {
-              if (senderPeerRef.current !== peer || settled) return
-              if (!peer.connected && peer._channel?.readyState !== 'open') {
-                finish(false)
-                return
-              }
-
-              await waitForDrain()
-              if (senderPeerRef.current !== peer || settled) return
-
-              // Pipelining: kirim batch chunk 64KB sebagai ArrayBuffer
-              const batchSize = 8
-              for (let i = 0; i < batchSize && offset < file.size; i++) {
-                const chunk = file.slice(offset, offset + chunkSize)
-                const buffer = await chunk.arrayBuffer()
-                if (senderPeerRef.current !== peer || settled) return
-
-                peer.send(buffer)
-                offset += buffer.byteLength
-                chunkCount += 1
-
-                if (chunkCount % 50 === 0 || offset >= file.size) {
-                  console.log(`[FILE] progress: ${Math.round((offset / file.size) * 100)}% (${chunkCount}/${totalChunks})`)
-                }
-              }
-
-              if (offset - lastProgressUpdate >= PROGRESS_UPDATE_BYTES || offset >= file.size) {
-                const elapsed = (Date.now() - startTime) / 1000
-                const speed = elapsed > 0 ? offset / elapsed : 0
-                setSendingFiles(prev => prev.map(f =>
-                  f.id === fileId ? { ...f, sent: offset, speed } : f
-                ))
-                lastProgressUpdate = offset
-              }
-            }
-
-            // Tunggu buffer benar-benar kosong sebelum mengirim file-end
-            const finalDrain = () => new Promise((resolve) => {
-              const check = () => {
-                if (!peer || peer.destroyed || !peer.connected || peer._channel?.readyState !== 'open') {
-                  resolve()
-                  return
-                }
-                const buf = (peer._channel && peer._channel.bufferedAmount) ?? peer.bufferSize ?? 0
-                if (buf === 0) resolve()
-                else setTimeout(check, 15)
-              }
-              check()
-            })
-
-            await finalDrain()
-            if (senderPeerRef.current !== peer || settled) return
-
-            console.log('[FILE] transfer done, sending end signal')
-            peer.send(JSON.stringify({ type: 'file-end' }))
-            transferDone = true
-
-            setHistory(h => [{ name: file.name, size: file.size, peer: recipient.name, time: Date.now(), type: 'sent' }, ...h].slice(0, 20))
-            setNotify({ type: 'success', message: `Berkas "${file.name}" terkirim ke ${recipient.name}` })
-
-            setTimeout(() => {
-              if (!settled) finish(true)
-            }, 10000)
-          }
-
-          await sendLoop()
-        } catch (err) {
-          console.error('[send] error:', err)
-          setError(err?.message ? `Gagal mengirim berkas: ${err.message}` : 'Gagal mengirim berkas.')
-          finish(false)
-        }
-      }
-
-      peer.on('connect', startTransfer)
-
-      const chan = peer._channel
-      if (chan) {
-        if (chan.readyState === 'open') {
-          startTransfer()
-        } else {
-          chan.addEventListener('open', startTransfer, { once: true })
-        }
-      }
-
-      const pc = peer._pc
-      if (pc) {
-        pc.addEventListener('iceconnectionstatechange', () => {
-          const state = pc.iceConnectionState
-          if (import.meta.env.DEV) console.log(`[file-send] iceConnectionState: ${state}`)
-          if (senderPeerRef.current !== peer || peer.destroyed) return
-
-          if (state === 'connected' || state === 'completed') {
-            clearDisconnectTimer()
-            if (peer._channel?.readyState === 'open') {
-              startTransfer()
-            }
-          } else if (state === 'disconnected') {
-            if (import.meta.env.DEV) console.log('[file-send] ICE disconnected, waiting 7s grace period for mobile recovery...')
-            clearDisconnectTimer()
-            disconnectTimer = setTimeout(() => {
-              if (senderPeerRef.current === peer && !peer.destroyed && pc.iceConnectionState === 'disconnected') {
-                if (import.meta.env.DEV) console.log('[file-send] Disconnect grace period expired without recovery')
-                if (!connected && !transferStarted && !settled) {
-                  failBeforeConnect(peer, 'ice-disconnected-timeout')
-                }
-              }
-            }, 7000)
-          } else if (state === 'failed') {
-            clearDisconnectTimer()
-            if (import.meta.env.DEV) console.log(`[file-send] ICE FAILED - checking conditions: connected=${connected} transferStarted=${transferStarted} settled=${settled}`)
-            if (!connected && !transferStarted && !settled) {
-              if (import.meta.env.DEV) console.log('[file-send] *** ICE failed detected, calling failBeforeConnect ***')
-              failBeforeConnect(peer, 'ice-failed')
-            } else {
-              if (import.meta.env.DEV) console.log('[file-send] ICE failed but blocked by flags')
-            }
-          }
-        })
-
-        if (typeof pc.connectionState === 'string') {
-          pc.addEventListener('connectionstatechange', () => {
-            if (pc.connectionState === 'connected' && peer._channel?.readyState === 'open') {
-              startTransfer()
-            }
-          })
-        }
-      }
-
-      peer.on('error', (err) => {
-        console.warn('[WEBRTC] peer error (sender):', err?.code || err?.name || 'unknown')
-        
-        if (senderPeerRef.current !== peer || settled || transferDone) {
-          return
-        }
-        
-        if (!connected && !transferStarted) {
-          failBeforeConnect(peer, 'error')
-          return
-        }
-        setError('Koneksi P2P langsung gagal. Perangkat mungkin berada di jaringan yang membatasi koneksi langsung.')
-        finish(false)
-      })
-
-      peer.on('close', () => {
-        console.log('[WEBRTC] peer closed (sender)')
-        
-        if (senderPeerRef.current !== peer || settled || transferDone) {
-          return
-        }
-        
-        if (!connected && !transferStarted) {
-          failBeforeConnect(peer, 'close')
-          return
-        }
-        finish(false)
-      })
-
-      connectTimeout = setTimeout(() => {
-        if (import.meta.env.DEV) console.log('[peer] connect timeout reached')
-        failBeforeConnect(peer, 'timeout')
-      }, PEER_CONNECT_TIMEOUT)
-    }
-
-    createPeerWithTimeout()
-  }), [addSystemMessage, getPeerConfig, sendFileViaWebSocket])
 
   const handleRename = () => {
     const newName = renameValue.trim()
@@ -2171,14 +982,35 @@ export default function App() {
     if (isSendingRef.current) return
     isSendingRef.current = true
 
-    while (fileQueueRef.current.length > 0) {
-      const item = fileQueueRef.current.shift()
-      await sendFile(item.id, item.file, item.recipient)
-      await new Promise(resolve => setTimeout(resolve, 100))
+    try {
+      while (fileQueueRef.current.length) {
+        const { id, file, recipient } = fileQueueRef.current.shift()
+        const transfers = transfersRef.current
+        const update = patch => setSendingFiles(prev => prev.map(item =>
+          item.id === id ? { ...item, ...patch } : item
+        ))
+        try {
+          if (!transfers || !usersRef.current.some(user => user.id === recipient.id)) {
+            throw new Error('Penerima sudah offline. Pilih kembali pengguna yang online.')
+          }
+          setError(null)
+          const route = await transfers.send(id, file, recipient.id, update)
+          if (transfers !== transfersRef.current) continue
+          update({ status: 'completed', sent: file.size })
+          setHistory(prev => [{ name: file.name, size: file.size, peer: recipient.name, time: Date.now(), type: 'sent' }, ...prev].slice(0, 20))
+          addSystemMessage(recipient.id, 'sent', file.name, file.size)
+          setNotify({ type: 'success', message: `Berkas "${file.name}" diterima ${recipient.name} via ${route}.` })
+          setTimeout(() => setSendingFiles(prev => prev.filter(item => item.id !== id)), 2000)
+        } catch (err) {
+          if (transfers !== transfersRef.current) continue
+          update({ status: 'failed', error: err.message })
+          setError(`${file.name}: ${err.message}`)
+        }
+      }
+    } finally {
+      isSendingRef.current = false
     }
-
-    isSendingRef.current = false
-  }, [sendFile])
+  }, [addSystemMessage])
 
   const handleFiles = useCallback((files, targetRecipient = null) => {
     const recipient = targetRecipient || selected
@@ -2306,9 +1138,12 @@ export default function App() {
   }
 
   const MAX_VISIBLE_PROGRESS = 10
-  const activeFiles = sendingFiles.filter(f => ['connecting', 'sending', 'completed'].includes(f.status))
+  const activeFiles = sendingFiles.filter(f => ['connecting', 'sending', 'confirming', 'completed', 'failed'].includes(f.status))
   const queuedFiles = sendingFiles.filter(f => f.status === 'queued')
-  const visibleProgress = activeFiles.slice(0, MAX_VISIBLE_PROGRESS)
+  const visibleProgress = [
+    ...activeFiles.filter(item => item.status !== 'failed'),
+    ...activeFiles.filter(item => item.status === 'failed').reverse()
+  ].slice(0, MAX_VISIBLE_PROGRESS)
   const queuedCount = queuedFiles.length
 
   const chatUser = users.find(u => u.id === chatOpen)
@@ -2351,7 +1186,7 @@ export default function App() {
     <footer className="site-footer"><span>Kirimin — Berbagi Berkas Langsung</span></footer>
   </main>
 
-  const recvPercent = receiving ? Math.min(100, Math.round((receiving.received / receiving.size) * 100)) : 0
+  const recvPercent = receiving?.size ? Math.min(100, Math.round((receiving.received / receiving.size) * 100)) : 0
   const recvSpeed = receiving ? formatSpeed(receiving.speed || 0) : ''
   const recvETA = (receiving && receiving.speed > 0 && receiving.received < receiving.size) ? Math.ceil((receiving.size - receiving.received) / receiving.speed) + 's' : ''
 
@@ -2514,8 +1349,9 @@ export default function App() {
                       <div>
                         <span>
                           {transfer.status === 'queued' && 'Menunggu'}
-                          {transfer.status === 'connecting' && (transfer.attempt > 1 ? `Mencoba ulang koneksi (${transfer.attempt}/3)...` : 'Menghubungkan')}
+                          {transfer.status === 'connecting' && (transfer.fallback ? 'Menghubungkan via relay' : 'Menghubungkan')}
                           {transfer.status === 'sending' && (transfer.fallback ? 'Mengirim via Relay' : 'Mengirim berkas')}
+                          {transfer.status === 'confirming' && 'Menunggu konfirmasi penyimpanan'}
                           {transfer.status === 'completed' && '✓ Selesai'}
                           {transfer.status === 'failed' && '✗ Gagal'}
                         </span>
@@ -2524,6 +1360,9 @@ export default function App() {
                     </div>
                     {transfer.status === 'sending' && <strong>{percent}%</strong>}
                     {transfer.status === 'completed' && <strong>100%</strong>}
+                    {transfer.status === 'failed' && (
+                      <button className="cancel-btn" onClick={() => cancelFile(transfer.id)}>Tutup</button>
+                    )}
                     {['connecting', 'sending'].includes(transfer.status) && (
                       <button
                         onClick={() => cancelFile(transfer.id)}
