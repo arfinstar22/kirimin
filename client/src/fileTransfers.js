@@ -4,9 +4,11 @@ const DIRECT_CONNECT_TIMEOUT = 5000
 const RELAY_CONNECT_TIMEOUT = 15000
 const IDLE_TIMEOUT = 180000
 const DIRECT_COOLDOWN = 60000
-const READ_BLOCK_SIZE = 1024 * 1024
-const DIRECT_HIGH_WATER = 2 * 1024 * 1024
-const RELAY_HIGH_WATER = 1024 * 1024
+const READ_BLOCK_SIZE = 4 * 1024 * 1024
+const DIRECT_HIGH_WATER = 4 * 1024 * 1024
+const DIRECT_LOW_WATER = 1024 * 1024
+const RELAY_HIGH_WATER = 2 * 1024 * 1024
+const RELAY_LOW_WATER = 512 * 1024
 const RELAY_CHUNK_SIZE = 262144
 const PROGRESS_BYTE_STEP = 262144
 const PROGRESS_TIME_STEP = 80
@@ -263,7 +265,7 @@ export class FileTransfers {
     }
   }
 
-  async stream(s, file, chunkSize, highWater, channel, buffered, write, end, update) {
+  async stream(s, file, chunkSize, highWater, lowWater, channel, buffered, write, end, update) {
     if (s.started || s.closed) return
     s.started = Date.now()
     let offset = 0
@@ -272,10 +274,8 @@ export class FileTransfers {
     let lastWatch = 0
     let lastWatchTime = s.started
     const blockSize = Math.max(chunkSize, READ_BLOCK_SIZE)
-    const lowThreshold = Math.min(512 * 1024, Math.floor(highWater / 2))
-    if (typeof channel?.bufferedAmountLowThreshold === 'number' &&
-        channel.bufferedAmountLowThreshold < lowThreshold) {
-      channel.bufferedAmountLowThreshold = lowThreshold
+    if (typeof channel?.bufferedAmountLowThreshold === 'number') {
+      channel.bufferedAmountLowThreshold = lowWater
     }
     const activity = (force = false) => {
       const now = Date.now()
@@ -297,7 +297,7 @@ export class FileTransfers {
       }
       s.wake = finish
       channel?.addEventListener?.('bufferedamountlow', finish, { once: true })
-      const timer = setTimeout(finish, channel ? 10 : 8)
+      const timer = setTimeout(finish, channel ? 50 : 15)
     })
     try {
       activity(true)
@@ -307,12 +307,14 @@ export class FileTransfers {
         if (s.closed || !block.byteLength) break
         for (let pos = 0; pos < block.byteLength && !s.closed; pos += chunkSize) {
           let previous = buffered()
-          while (!s.closed && previous > highWater) {
-            await waitDrain()
-            if (s.closed) return
-            const current = buffered()
-            if (current < previous) activity()
-            previous = current
+          if (previous > highWater) {
+            while (!s.closed && previous > lowWater) {
+              await waitDrain()
+              if (s.closed) return
+              const current = buffered()
+              if (current < previous) activity()
+              previous = current
+            }
           }
           if (s.closed) return
           const piece = block.subarray(pos, Math.min(pos + chunkSize, block.byteLength))
@@ -365,8 +367,8 @@ export class FileTransfers {
             try {
               peer.send(JSON.stringify({ type: 'file-meta', name: file.name, size: file.size, mime: file.type }))
               const max = peer._pc?.sctp?.maxMessageSize
-              const size = max > 0 ? Math.min(65536, max) : 16384
-              void this.stream(s, file, size, DIRECT_HIGH_WATER, peer._channel, () => peer.bufferSize,
+              const size = max > 0 ? Math.min(262144, max) : 65536
+              void this.stream(s, file, size, DIRECT_HIGH_WATER, DIRECT_LOW_WATER, peer._channel, () => peer.bufferSize,
                 chunk => peer.send(chunk), () => peer.send(JSON.stringify({ type: 'file-end' })), update)
             } catch (err) { s.finish(err) }
           })
@@ -388,7 +390,7 @@ export class FileTransfers {
       const send = (type, payload) => writeSocket(socket, { type, target: recipient, sessionId: id, ...payload })
       try {
         update({ status: 'connecting', fallback: true, connected: false, sent: 0, speed: 0 })
-        relay.start = () => this.stream(relay, file, RELAY_CHUNK_SIZE, RELAY_HIGH_WATER, null, () => socket.bufferedAmount,
+        relay.start = () => this.stream(relay, file, RELAY_CHUNK_SIZE, RELAY_HIGH_WATER, RELAY_LOW_WATER, null, () => socket.bufferedAmount,
           chunk => send('file-chunk', { chunk: encode(chunk) }), () => send('file-complete'), update)
         relay.watch(RELAY_CONNECT_TIMEOUT, 'Penerima tidak menjawab tawaran relay.')
         send('file-offer', { fileName: file.name, fileSize: file.size, mime: file.type })

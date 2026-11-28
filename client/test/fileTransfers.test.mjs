@@ -303,3 +303,73 @@ test('non-fatal addIceCandidate failure does not abort direct connection', async
   assert.equal(await a.send('ice', sample(128), recipient, noop), 'langsung')
   assert.equal(saved.length, 1)
 })
+
+test('direct stream uses up to 256KB chunks and wakes via bufferedamountlow hysteresis', async t => {
+  const room = new SignalingRoom({}, {})
+  const peers = new Map()
+  const sessions = new Map()
+  const saved = []
+  const chunkSizes = []
+  let nextOffer = 0
+  for (const id of ['A', 'B']) {
+    const user = { id, name: id, socket: { send(raw) {
+      const message = JSON.parse(raw)
+      queueMicrotask(() => {
+        if (message.type.startsWith('file-')) sessions.get(id).handleRelay(message)
+        else sessions.get(id).handleSignal(message)
+      })
+    } } }
+    room.users.set(id, user)
+    const socket = { readyState: 1, bufferedAmount: 0, send: raw => room.handleMessage(user, raw) }
+    sessions.set(id, new FileTransfers({
+      getSocket: () => socket,
+      createPeer: initiator => {
+        const peer = new EventEmitter()
+        const channel = new EventTarget()
+        channel.bufferedAmountLowThreshold = 65536
+        peer._channel = channel
+        peer.bufferSize = 0
+        peer._pc = { sctp: { maxMessageSize: 262144 } }
+        peer.destroy = () => { peer.destroyed = true }
+        peer.send = data => {
+          if (typeof data !== 'string') {
+            chunkSizes.push(data.byteLength)
+            peer.bufferSize += data.byteLength
+            if (peer.bufferSize > 4 * 1024 * 1024) {
+              queueMicrotask(() => {
+                peer.bufferSize = 1024 * 1024
+                channel.dispatchEvent(new Event('bufferedamountlow'))
+              })
+            }
+          }
+          const remote = peer.remote
+          queueMicrotask(() => remote.emit('data', data))
+        }
+        peer.signal = signal => {
+          if (signal.type === 'offer') {
+            peer.remote = peers.get(signal.sdp)
+            peer.remote.remote = peer
+            queueMicrotask(() => peer.emit('signal', { type: 'answer', sdp: signal.sdp }))
+          } else if (signal.type === 'answer') {
+            queueMicrotask(() => peer.emit('connect'))
+          }
+        }
+        if (initiator) {
+          const sdp = String(++nextOffer)
+          peers.set(sdp, peer)
+          queueMicrotask(() => peer.emit('signal', { type: 'offer', sdp }))
+        }
+        return peer
+      },
+      progress: noop, receiveError: noop,
+      received: row => saved.push(row), nameOf: sender => sender,
+      save: async row => row
+    }))
+  }
+  t.after(() => { for (const s of sessions.values()) s.dispose() })
+  const file = sample(5 * 1024 * 1024 + 123, 'burst.bin')
+  assert.equal(await sessions.get('A').send('burst', file, recipient, noop), 'langsung')
+  assert.equal(chunkSizes[0], 262144)
+  assert.equal(saved.length, 1)
+  assert.deepEqual(await saved[0].blob.arrayBuffer(), await file.arrayBuffer())
+})
