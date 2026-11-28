@@ -373,3 +373,47 @@ test('direct stream uses up to 256KB chunks and wakes via bufferedamountlow hyst
   assert.equal(saved.length, 1)
   assert.deepEqual(await saved[0].blob.arrayBuffer(), await file.arrayBuffer())
 })
+
+test('bindPeer prioritizes host/srflx and delays relay candidates by 600ms', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sentSignals = []
+  let peerInstance
+  const transfers = new FileTransfers({
+    getSocket: () => ({ readyState: 1, send: raw => sentSignals.push(JSON.parse(raw)) }),
+    createPeer: () => {
+      peerInstance = new EventEmitter()
+      peerInstance.destroy = () => { peerInstance.destroyed = true }
+      return peerInstance
+    },
+    progress: noop, receiveError: noop, received: noop, nameOf: x => x, save: async x => x
+  })
+  t.after(() => transfers.dispose())
+
+  const s = transfers.session(transfers.direct, 'k')
+  transfers.bindPeer(s, 'B', 't1', true)
+
+  peerInstance.emit('signal', { type: 'candidate', candidate: { candidate: 'candidate:1 1 udp 2122260223 192.168.1.2 5000 typ host' } })
+  peerInstance.emit('signal', { type: 'candidate', candidate: { candidate: 'candidate:2 1 udp 1686052607 1.2.3.4 5000 typ srflx' } })
+  peerInstance.emit('signal', { type: 'candidate', candidate: { candidate: 'candidate:3 1 udp 41885439 5.6.7.8 5000 typ relay' } })
+  assert.equal(sentSignals.length, 2)
+
+  t.mock.timers.tick(599)
+  assert.equal(sentSignals.length, 2)
+
+  t.mock.timers.tick(1)
+  assert.equal(sentSignals.length, 3)
+  assert.match(sentSignals[2].data.candidate.candidate, /typ relay/)
+
+  // Once unlocked, subsequent relay candidates emit immediately.
+  peerInstance.emit('signal', { type: 'candidate', candidate: { candidate: 'candidate:4 1 udp 41885439 5.6.7.9 5001 typ relay' } })
+  assert.equal(sentSignals.length, 4)
+
+  // If peer connects before 600ms, queued relay candidates are dropped.
+  const s2 = transfers.session(transfers.direct, 'k2')
+  transfers.bindPeer(s2, 'B', 't2', true)
+  const beforeConnect = sentSignals.length
+  peerInstance.emit('signal', { type: 'candidate', candidate: { candidate: 'candidate:5 1 udp 41885439 5.6.7.10 5002 typ relay' } })
+  peerInstance.emit('connect')
+  t.mock.timers.tick(700)
+  assert.equal(sentSignals.length, beforeConnect)
+})

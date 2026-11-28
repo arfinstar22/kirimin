@@ -393,7 +393,14 @@ export default function App() {
       return item
     }).filter(Boolean)
 
-    const iceServers = [...DEFAULT_STUN_SERVERS, ...normalizedTurn]
+    const hasCloudflareStun = normalizedTurn.some(s => {
+      const urls = Array.isArray(s.urls) ? s.urls : [s.urls]
+      return urls.some(u => typeof u === 'string' && u.includes('stun.cloudflare.com'))
+    })
+    const stunServers = hasCloudflareStun
+      ? DEFAULT_STUN_SERVERS.filter(s => !s.urls.includes('stun.cloudflare.com'))
+      : DEFAULT_STUN_SERVERS
+    const iceServers = [...stunServers, ...normalizedTurn]
     return {
       initiator,
       trickle: true,
@@ -1388,8 +1395,12 @@ export default function App() {
                         <span>{formatSize(transfer.sent)} dari {formatSize(transfer.size)}</span>
                         {speed && <span>{speed}</span>}
                         {eta && <span className="eta">Sisa {eta}</span>}
-                        {transfer.connected && <span className="conn ok">Terhubung langsung</span>}
-                        {transfer.fallback && <span className="conn pulse">Koneksi Relay</span>}
+                        {transfer.connected && (
+                          <span className={`conn ${transfer.routeType === 'turn' ? 'pulse' : 'ok'}`}>
+                            {transfer.routeType === 'lan' ? 'P2P Lokal (LAN)' : transfer.routeType === 'turn' ? 'P2P via TURN' : 'P2P Langsung'}
+                          </span>
+                        )}
+                        {transfer.fallback && <span className="conn pulse">Relay Server</span>}
                       </div>
                     </>
                   )}
@@ -1408,7 +1419,7 @@ export default function App() {
           <div className="progress-card">
             <div className="progress-head"><div className="progress-label"><span className={`dot ${receiving?.connected ? 'ok' : 'pulse'}`} /><div><span>{receiving?.connected ? 'Menerima berkas' : receiving?.fallback ? 'Menerima via Relay' : 'Menunggu koneksi'}</span><b>{receiving?.name || 'Menyiapkan transfer'}</b></div></div><strong>{recvPercent}%</strong></div>
             <div className="track"><div style={{ width: `${recvPercent}%` }} /></div>
-            <div className="progress-meta"><span>{formatSize(receiving.received)} dari {formatSize(receiving.size)}</span><span>{recvSpeed}</span>{recvETA && <span className="eta">Sisa {recvETA}</span>}<span className={`conn ${receiving?.connected ? 'ok' : 'pulse'}`}>{receiving?.connected ? 'Terhubung langsung' : receiving?.fallback ? 'Koneksi Relay' : 'Menghubungkan…'}</span></div>
+            <div className="progress-meta"><span>{formatSize(receiving.received)} dari {formatSize(receiving.size)}</span><span>{recvSpeed}</span>{recvETA && <span className="eta">Sisa {recvETA}</span>}<span className={`conn ${receiving?.connected && receiving.routeType !== 'turn' ? 'ok' : 'pulse'}`}>{receiving?.connected ? (receiving.routeType === 'lan' ? 'P2P Lokal (LAN)' : receiving.routeType === 'turn' ? 'P2P via TURN' : 'P2P Langsung') : receiving?.fallback ? 'Relay Server' : 'Menghubungkan…'}</span></div>
           </div>
         )}
       </article>

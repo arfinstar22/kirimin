@@ -1,6 +1,7 @@
 // file-complete in the reverse direction is the relay receipt. Existing Workers
 // already forward this envelope, so the two deployments can roll out separately.
 const DIRECT_CONNECT_TIMEOUT = 5000
+const RELAY_CANDIDATE_DELAY = 600
 const RELAY_CONNECT_TIMEOUT = 15000
 const IDLE_TIMEOUT = 180000
 const DIRECT_COOLDOWN = 60000
@@ -30,6 +31,28 @@ function decode(base64) {
   const bytes = new Uint8Array(binary.length)
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
   return bytes
+}
+
+async function detectIceRoute(peer) {
+  const pc = peer?._pc
+  if (typeof pc?.getStats !== 'function') return null
+  try {
+    const stats = await pc.getStats()
+    let selected = null
+    stats.forEach(report => {
+      if (report.type === 'transport' && report.selectedCandidatePairId) {
+        selected = stats.get(report.selectedCandidatePairId) || selected
+      } else if (!selected && report.type === 'candidate-pair' && (report.selected || report.nominated)) {
+        selected = report
+      }
+    })
+    if (!selected) return null
+    const localType = stats.get(selected.localCandidateId)?.candidateType
+    const remoteType = stats.get(selected.remoteCandidateId)?.candidateType
+    if (localType === 'relay' || remoteType === 'relay') return 'turn'
+    if (localType === 'host' && remoteType === 'host') return 'lan'
+    return 'p2p'
+  } catch { return null }
 }
 
 function writeSocket(socket, message) {
@@ -62,6 +85,8 @@ class Session {
     if (this.closed) return
     this.closed = true
     clearTimeout(this.timer)
+    this.cleanup?.()
+    this.cleanup = null
     this.wake?.()
     this.wake = null
     this.onFinish(error)
@@ -102,10 +127,16 @@ export class FileTransfers {
       const addIce = peer._pc.addIceCandidate.bind(peer._pc)
       peer._pc.addIceCandidate = candidate => addIce(candidate).catch(() => {})
     }
-    peer.on('connect', () => this.directCooldown.delete(from))
-    peer.on('error', err => s.finish(err))
-    peer.on('close', () => s.finish(new Error(s.ended ? UNCONFIRMED : 'Koneksi langsung terputus.')))
-    peer.on('signal', data => {
+    const relayQueue = []
+    let relayTimer = null
+    let relayUnlocked = false
+    const clearRelayDelay = () => {
+      clearTimeout(relayTimer)
+      relayTimer = null
+      relayQueue.length = 0
+    }
+    s.cleanup = clearRelayDelay
+    const sendSignal = data => {
       if (s.closed) return
       try {
         writeSocket(this.getSocket(), {
@@ -113,6 +144,31 @@ export class FileTransfers {
           target: from, data: { ...data, transferId: id }
         })
       } catch (err) { s.finish(err) }
+    }
+    peer.on('connect', () => {
+      s.connected = true
+      clearRelayDelay()
+      this.directCooldown.delete(from)
+    })
+    peer.on('error', err => s.finish(err))
+    peer.on('close', () => s.finish(new Error(s.ended ? UNCONFIRMED : 'Koneksi langsung terputus.')))
+    peer.on('signal', data => {
+      if (s.closed) return
+      const isRelay = data.type === 'candidate' && /\btyp\s+relay\b/i.test(data.candidate?.candidate || '')
+      if (isRelay && !relayUnlocked) {
+        if (s.connected) return
+        relayQueue.push(data)
+        if (!relayTimer) {
+          relayTimer = setTimeout(() => {
+            relayTimer = null
+            relayUnlocked = true
+            if (s.closed || s.connected) { relayQueue.length = 0; return }
+            while (relayQueue.length) sendSignal(relayQueue.shift())
+          }, RELAY_CANDIDATE_DELAY)
+        }
+        return
+      }
+      sendSignal(data)
     })
     return peer
   }
@@ -132,14 +188,14 @@ export class FileTransfers {
     this.receiveProgress(s)
   }
 
-  receiveProgress(s) {
+  receiveProgress(s, force = false) {
     const now = Date.now()
     if (s.bytes === 0 || s.bytes === s.meta.size || now - s.lastWatchTime >= 1000 || s.bytes - s.lastWatch >= PROGRESS_BYTE_STEP) {
       s.lastWatch = s.bytes
       s.lastWatchTime = now
       s.watch(IDLE_TIMEOUT, 'Penerimaan terhenti karena tidak ada kemajuan.')
     }
-    if (s.bytes && s.bytes !== s.meta.size &&
+    if (!force && s.bytes && s.bytes !== s.meta.size &&
         (now - s.lastUpdateTime < PROGRESS_TIME_STEP || s.bytes - s.lastUpdate < PROGRESS_BYTE_STEP) &&
         now - s.lastUpdateTime < 250) return
     s.lastUpdate = s.bytes
@@ -147,7 +203,7 @@ export class FileTransfers {
     this.progress(s, {
       name: s.meta.name, size: s.meta.size, received: s.bytes,
       speed: 1000 * s.bytes / Math.max(1, now - s.started),
-      connected: !!s.peer, fallback: !s.peer
+      connected: !!s.peer, fallback: !s.peer, routeType: s.routeType || null
     })
   }
 
@@ -201,6 +257,13 @@ export class FileTransfers {
         s.from = from
         const peer = this.bindPeer(s, from, id, false)
         s.reply = (type, error) => peer.send(JSON.stringify({ type, error }))
+        peer.on('connect', () => {
+          void detectIceRoute(peer).then(routeType => {
+            if (!routeType || s.closed) return
+            s.routeType = routeType
+            if (s.meta) this.receiveProgress(s, true)
+          })
+        })
         peer.on('data', value => {
           if (s.closed || s.saving) return
           try {
@@ -365,6 +428,9 @@ export class FileTransfers {
           peer.on('connect', () => {
             if (s.closed) return
             try {
+              void detectIceRoute(peer).then(routeType => {
+                if (routeType && !s.closed) update({ routeType })
+              })
               peer.send(JSON.stringify({ type: 'file-meta', name: file.name, size: file.size, mime: file.type }))
               const max = peer._pc?.sctp?.maxMessageSize
               const size = max > 0 ? Math.min(262144, max) : 65536
