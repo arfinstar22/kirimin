@@ -1,7 +1,34 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import Peer from 'simple-peer-light'
+import {
+  ArrowLeft,
+  ArrowsClockwise,
+  Bell,
+  CheckCircle,
+  CloudArrowUp,
+  DownloadSimple,
+  File,
+  FileArchive,
+  FileImage,
+  FileText,
+  FileVideo,
+  FolderOpen,
+  Lightning,
+  LockSimple,
+  MagnifyingGlass,
+  Moon,
+  PaperPlaneRight,
+  Paperclip,
+  PencilSimple,
+  SignOut,
+  Sun,
+  Trash,
+  UploadSimple,
+  Users,
+  WarningCircle,
+  X
+} from '@phosphor-icons/react'
 import { FileTransfers } from './fileTransfers'
-import './index.css'
 import { saveReceivedFile, getAllReceivedFiles, getReceivedFile, markDownloaded, deleteReceivedFile } from './storage/fileStore'
 
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'wss://kirimin-signaling.darfinstar.workers.dev/ws'
@@ -11,6 +38,7 @@ const formatSize = (bytes) => {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
+
 const formatSpeed = (bps) => `${formatSize(bps)}/s`
 
 const generateId = () => {
@@ -78,9 +106,7 @@ function attachIceDiagnostics(peer, role) {
       console.log(`[ICE] gathering state: ${pc.iceGatheringState} (${role})`)
       if (pc.iceGatheringState === 'complete') {
         console.log(`[ICE] gathering complete (${role}): host=${hostFound} srflx=${srflxFound} relay=${relayFound}`)
-        if (relayFound) {
-          console.log(`[ICE] relay candidate discovered (${role})`)
-        }
+        if (relayFound) console.log(`[ICE] relay candidate discovered (${role})`)
         logIceStats(peer, role)
       }
     })
@@ -88,18 +114,8 @@ function attachIceDiagnostics(peer, role) {
     pc.addEventListener('iceconnectionstatechange', () => {
       const state = pc.iceConnectionState
       console.log(`[ICE] connection state: ${state} (${role})`)
-      if (state === 'checking') {
-        console.log(`[ICE] checking (${role})`)
-      } else if (state === 'connected') {
-        console.log(`[ICE] connected (${role})`)
+      if (state === 'connected' || state === 'completed') {
         logIceStats(peer, role)
-      } else if (state === 'completed') {
-        console.log(`[ICE] completed (${role})`)
-        logIceStats(peer, role)
-      } else if (state === 'failed') {
-        console.log(`[ICE] failed (${role})`)
-      } else if (state === 'disconnected') {
-        console.log(`[ICE] disconnected (${role})`)
       }
     })
 
@@ -110,15 +126,6 @@ function attachIceDiagnostics(peer, role) {
     if (typeof pc.connectionState === 'string') {
       pc.addEventListener('connectionstatechange', () => {
         console.log(`[WEBRTC] connection state: ${pc.connectionState} (${role})`)
-        if (pc.connectionState === 'connected') {
-          console.log(`[WEBRTC] peer connected (${role})`)
-        } else if (pc.connectionState === 'disconnected') {
-          console.log(`[WEBRTC] peer disconnected (${role})`)
-        } else if (pc.connectionState === 'closed') {
-          console.log(`[WEBRTC] peer closed (${role})`)
-        } else if (pc.connectionState === 'failed') {
-          console.log(`[WEBRTC] peer error (${role})`)
-        }
       })
     }
 
@@ -135,81 +142,43 @@ function attachIceDiagnostics(peer, role) {
       if (type === 'relay') relayFound = true
       else if (type === 'srflx') srflxFound = true
       else if (type === 'host') hostFound = true
-
       const proto = e.candidate.protocol || 'udp'
       console.log(`[ICE] candidate: type=${type} protocol=${proto} (${role})`)
     })
-
   } catch (err) {
     console.warn('[WEBRTC] diagnostics attachment failed:', err)
   }
 }
 
-function IconArrow() {
-  return (
-    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M12 5v14M5 12l7-7 7 7" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"/>
-    </svg>
-  )
-}
-function IconDownload() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" fill="none"/>
-    </svg>
-  )
-}
-function IconCloud() {
-  return (
-    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
-    </svg>
-  )
-}
-function IconCheck() {
-  return <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-}
-function IconMoon() {
-  return <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20.4 15.1A8.6 8.6 0 0 1 8.9 3.6 8.6 8.6 0 1 0 20.4 15.1Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>
-}
-function IconSun() {
-  return <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3.5" stroke="currentColor" strokeWidth="1.8" /><path d="M12 2.5v2M12 19.5v2M21.5 12h-2M4.5 12h-2M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4M18.7 18.7l-1.4-1.4M6.7 6.7 5.3 5.3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
-}
-function IconRefresh() {
-  return <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M23 4v6h-6M1 20v-6h6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>
-}
-function IconBell() {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" width="20" height="20">
-      <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M13.73 21a2 2 0 0 1-3.46 0" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  )
-}
 function Logo({ dark }) {
   return (
     <img
-      src={dark ? "/logo-light.png" : "/logo-dark.png"}
+      src={dark ? '/logo-light.png' : '/logo-dark.png'}
       alt="Kirimin"
       className="brand-logo"
     />
   )
 }
-function ThemeToggle({ dark, onClick }) {
-  return <button className="theme-toggle" onClick={onClick} aria-label={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'} title={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'}>{dark ? <IconSun /> : <IconMoon />}</button>
+
+function FileTypeIcon({ name, size = 18 }) {
+  const ext = (name?.split('.').pop() || '').toLowerCase()
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic'].includes(ext)) return <FileImage size={size} weight="duotone" />
+  if (['mp4', 'mov', 'mkv', 'webm', 'avi'].includes(ext)) return <FileVideo size={size} weight="duotone" />
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return <FileArchive size={size} weight="duotone" />
+  if (['pdf', 'doc', 'docx', 'txt', 'md', 'csv', 'xlsx', 'ppt', 'pptx'].includes(ext)) return <FileText size={size} weight="duotone" />
+  return <File size={size} weight="duotone" />
 }
-function RefreshButton() {
-  return <button className="theme-toggle" onClick={() => window.location.reload()} aria-label="Refresh aplikasi" title="Refresh aplikasi"><IconRefresh /></button>
-}
+
 function initials(value) {
   return value.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase()
 }
+
 function formatTime(time) {
   return new Intl.DateTimeFormat('id-ID', { hour: '2-digit', minute: '2-digit' }).format(time)
 }
+
 function formatRelativeTime(epoch) {
-  const now = Date.now()
-  const diff = now - epoch
+  const diff = Date.now() - epoch
   const sec = Math.floor(diff / 1000)
   if (sec < 60) return 'Baru diterima'
   const min = Math.floor(sec / 60)
@@ -226,12 +195,11 @@ function formatBytes(bytes, decimals = 2) {
   const dm = decimals < 0 ? 0 : decimals
   const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB']
   const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i]
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`
 }
 
 function formatDate(timestamp) {
-  const date = new Date(timestamp)
-  return date.toLocaleDateString('id-ID', {
+  return new Date(timestamp).toLocaleDateString('id-ID', {
     day: 'numeric',
     month: 'short',
     year: 'numeric',
@@ -240,6 +208,11 @@ function formatDate(timestamp) {
   })
 }
 
+function routeLabel(routeType) {
+  if (routeType === 'lan') return 'P2P Lokal (LAN)'
+  if (routeType === 'turn') return 'P2P via TURN'
+  return 'P2P Langsung'
+}
 
 export default function App() {
   const prefersDark = useMediaQuery('(prefers-color-scheme: dark)')
@@ -251,6 +224,7 @@ export default function App() {
   const [loginError, setLoginError] = useState('')
   const [joined, setJoined] = useState(isAuthenticated && !!savedName)
   const [users, setUsers] = useState([])
+  const [contactQuery, setContactQuery] = useState('')
   const [selected, setSelected] = useState(null)
   const [sendingFiles, setSendingFiles] = useState([])
   const [receiving, setReceiving] = useState(null)
@@ -269,20 +243,24 @@ export default function App() {
   const [wsState, setWsState] = useState('disconnected')
   const [showFileManager, setShowFileManager] = useState(false)
   const [fileSearchQuery, setFileSearchQuery] = useState('')
+  const [isDraggingOver, setIsDraggingOver] = useState(false)
+
   const transfersRef = useRef(null)
   const usersRef = useRef([])
   const socketRef = useRef(null)
   const wsRef = useRef(null)
   const fileQueueRef = useRef([])
   const isSendingRef = useRef(false)
-  const urlCacheRef = useRef([])
+  const dragDepthRef = useRef(0)
+  const messagesEndRef = useRef(null)
   const audioRef = useRef(new Audio('data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQQAAAA='))
+
   const [showProfile, setShowProfile] = useState(false)
   const [showNotifications, setShowNotifications] = useState(false)
-  const [showDownloadPanel, setShowDownloadPanel] = useState(false)
   const [showRename, setShowRename] = useState(false)
   const [renameValue, setRenameValue] = useState('')
   const [renameError, setRenameError] = useState('')
+
   const reconnectAttemptRef = useRef(0)
   const reconnectTimerRef = useRef(null)
   const shouldReconnectRef = useRef(true)
@@ -291,19 +269,19 @@ export default function App() {
   const forceLogoutReceivedRef = useRef(false)
   const profileContainerRef = useRef(null)
   const notificationWrapRef = useRef(null)
+
   const [chatOpen, setChatOpen] = useState(null)
   const chatOpenRef = useRef(null)
   const [chatMessages, setChatMessages] = useState({})
   const [chatInput, setChatInput] = useState('')
   const [unreadCount, setUnreadCount] = useState({})
-  const chatContainerRef = useRef(null)
-  const chatFileInputRef = useRef(null)
   const [typingUsers, setTypingUsers] = useState({})
   const typingTimeoutsRef = useRef({})
   const typingTimerRef = useRef(null)
   const typingStateRef = useRef({ active: false, recipientId: null })
   const turnServersRef = useRef([])
   const turnFetchStateRef = useRef('idle')
+
   const loadReceivedFiles = useCallback(async () => {
     try {
       const files = await getAllReceivedFiles()
@@ -314,7 +292,7 @@ export default function App() {
     }
   }, [])
 
-  const addSystemMessage = useCallback((userId, type, fileName, fileSize) => {
+  const addSystemMessage = useCallback((userId, type, fileName, fileSize, recordId = null) => {
     if (!userId) return
     setChatMessages(prev => {
       const userMessages = prev[userId] || []
@@ -325,6 +303,7 @@ export default function App() {
           systemType: type,
           fileName,
           fileSize,
+          recordId,
           timestamp: Date.now()
         }]
       }
@@ -412,7 +391,7 @@ export default function App() {
   }, [])
 
   const sendTypingEvent = useCallback((isTyping, recipientId = null) => {
-    const targetId = recipientId || chatOpen
+    const targetId = recipientId || chatOpenRef.current
     if (!targetId) return
     const s = socketRef.current
     if (!s || s.readyState !== WebSocket.OPEN) return
@@ -421,7 +400,7 @@ export default function App() {
       to: targetId,
       isTyping
     }))
-  }, [chatOpen])
+  }, [])
 
   const stopTyping = useCallback(() => {
     const state = typingStateRef.current
@@ -447,7 +426,7 @@ export default function App() {
 
     if (!typingStateRef.current.active) {
       typingStateRef.current.active = true
-      typingStateRef.current.recipientId = chatOpen
+      typingStateRef.current.recipientId = chatOpenRef.current
       sendTypingEvent(true)
     }
 
@@ -455,13 +434,15 @@ export default function App() {
     typingTimerRef.current = setTimeout(() => {
       stopTyping()
     }, 1500)
-  }, [chatOpen, sendTypingEvent, stopTyping])
+  }, [sendTypingEvent, stopTyping])
 
   const handleDownloadFile = useCallback(async (id) => {
     try {
       const file = await getReceivedFile(id)
-      if (!file) return
-
+      if (!file || !file.blob) {
+        setNotify({ type: 'error', message: 'Berkas sudah dihapus atau tidak ditemukan.' })
+        return
+      }
       const url = URL.createObjectURL(file.blob)
       const a = document.createElement('a')
       a.href = url
@@ -469,12 +450,13 @@ export default function App() {
       document.body.appendChild(a)
       a.click()
       document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
 
       await markDownloaded(id)
       await loadReceivedFiles()
     } catch (err) {
       if (import.meta.env.DEV) console.error('[files] download failed:', err)
+      setNotify({ type: 'error', message: 'Gagal mengunduh berkas.' })
     }
   }, [loadReceivedFiles])
 
@@ -485,6 +467,7 @@ export default function App() {
       await loadReceivedFiles()
     } catch (err) {
       if (import.meta.env.DEV) console.error('[files] delete failed:', err)
+      setNotify({ type: 'error', message: 'Gagal menghapus berkas.' })
     }
   }, [loadReceivedFiles])
 
@@ -492,22 +475,23 @@ export default function App() {
     let active = true
     getAllReceivedFiles()
       .then(files => {
-        if (active) {
-          const sorted = [...files].sort((a, b) => b.receivedAt - a.receivedAt)
-          setReceivedFiles(sorted)
-        }
+        if (active) setReceivedFiles([...files].sort((a, b) => b.receivedAt - a.receivedAt))
       })
       .catch(err => {
         if (import.meta.env.DEV) console.error('[store] failed to load received files:', err)
       })
-    return () => {
-      active = false
-    }
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
   }, [dark])
+
+  useEffect(() => {
+    if (!notify) return
+    const timer = setTimeout(() => setNotify(null), 4500)
+    return () => clearTimeout(timer)
+  }, [notify])
 
   useEffect(() => {
     const handleClickOutside = (event) => {
@@ -517,13 +501,21 @@ export default function App() {
       if (notificationWrapRef.current && !notificationWrapRef.current.contains(event.target)) {
         setShowNotifications(false)
       }
-      if (chatContainerRef.current && !chatContainerRef.current.contains(event.target)) {
-        setChatOpen(null)
+    }
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        setShowProfile(false)
+        setShowNotifications(false)
+        setShowRename(false)
+        setShowFileManager(false)
       }
     }
-
     document.addEventListener('mousedown', handleClickOutside)
-    return () => document.removeEventListener('mousedown', handleClickOutside)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
   }, [])
 
   useEffect(() => {
@@ -562,20 +554,15 @@ export default function App() {
     const scheduleMidnightCleanup = () => {
       const now = new Date()
       const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
-      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime())
-
+      const ms = Math.max(1000, nextMidnight.getTime() - now.getTime())
       timer = setTimeout(() => {
         checkDateAndClear()
         scheduleMidnightCleanup()
-      }, delay)
+      }, ms)
     }
 
     scheduleMidnightCleanup()
-
-    const handleFocusOrVisibility = () => {
-      checkDateAndClear()
-    }
-
+    const handleFocusOrVisibility = () => checkDateAndClear()
     window.addEventListener('focus', handleFocusOrVisibility)
     document.addEventListener('visibilitychange', handleFocusOrVisibility)
 
@@ -595,6 +582,10 @@ export default function App() {
   }, [name])
 
   useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [chatMessages, chatOpen, typingUsers])
+
+  useEffect(() => {
     if (!joined) return
     if (turnFetchStateRef.current === 'idle') fetchTurnServers()
 
@@ -612,17 +603,20 @@ export default function App() {
       save: saveReceivedFile,
       progress: (session, info) => {
         if (transfersRef.current !== transfers) return
-        if (info) setReceiving({ ...info, session })
+        if (info) setReceiving({ ...info, session, from: session.from })
         else setReceiving(current => current?.session === session ? null : current)
       },
       receiveError: message => setError(message),
       received: (record, from) => {
         if (transfersRef.current !== transfers) return
         setReceivedFiles(prev => [record, ...prev.filter(item => item.id !== record.id)])
-        setShowDownloadPanel(true)
-        setNotify({ type: 'info', message: `Berkas "${record.name}" diterima.` })
-        setHistory(prev => [{ name: record.name, size: record.size, peer: record.sender, time: Date.now(), type: 'received' }, ...prev].slice(0, 20))
-        addSystemMessage(from, 'received', record.name, record.size)
+        setNotify({ type: 'info', message: `Berkas "${record.name}" diterima dari ${record.sender}.` })
+        setHistory(prev => {
+          const next = [{ name: record.name, size: record.size, peer: record.sender, time: Date.now(), type: 'received' }, ...prev].slice(0, 20)
+          try { localStorage.setItem('kirimin_transfer_history', JSON.stringify(next)) } catch { /* ignore */ }
+          return next
+        })
+        addSystemMessage(from, 'received', record.name, record.size, record.id)
         audioRef.current.play().catch(() => {})
       }
     })
@@ -630,66 +624,49 @@ export default function App() {
 
     const scheduleReconnect = () => {
       if (!shouldReconnectRef.current || forceLogoutReceivedRef.current) return
-
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null
       }
-
       const attempt = reconnectAttemptRef.current
-      const delay = Math.min(BASE_DELAY * Math.pow(2, attempt), MAX_RECONNECT_DELAY)
-      const jitter = Math.random() * 200
-      const finalDelay = delay + jitter
-
-      console.log(`[WS] reconnect scheduled: ${Math.round(finalDelay)}ms (attempt ${attempt + 1})`)
+      const waitMs = Math.min(BASE_DELAY * Math.pow(2, attempt), MAX_RECONNECT_DELAY) + Math.random() * 200
       setWsState('reconnecting')
-
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null
         reconnectAttemptRef.current += 1
         connect()
-      }, finalDelay)
+      }, waitMs)
     }
 
     const handleSocketClosed = (ws, event) => {
       if (socketRef.current !== ws) return
-      console.log('[WS] closed, cleaning up socket')
-
       socketRef.current = null
       wsRef.current = null
-
       transfers.socketClosed()
       usersRef.current = []
       socketIdRef.current = null
       setSocketId(null)
       setSelected(null)
+      setChatOpen(null)
       setUsers([])
 
       if (event?.code === 4001 || event?.code === 4000) {
         setWsState('disconnected')
         return
       }
-
-      if (shouldReconnectRef.current && !forceLogoutReceivedRef.current) {
-        scheduleReconnect()
-      } else {
-        setWsState('disconnected')
-      }
+      if (shouldReconnectRef.current && !forceLogoutReceivedRef.current) scheduleReconnect()
+      else setWsState('disconnected')
     }
 
     const connect = () => {
       if (!shouldReconnectRef.current || forceLogoutReceivedRef.current) return
-
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null
       }
-
       const existing = socketRef.current
       if (existing) {
-        if (existing.readyState === WebSocket.CONNECTING || existing.readyState === WebSocket.OPEN) {
-          return
-        }
+        if (existing.readyState === WebSocket.CONNECTING || existing.readyState === WebSocket.OPEN) return
         existing.onopen = null
         existing.onmessage = null
         existing.onerror = null
@@ -708,11 +685,7 @@ export default function App() {
       wsRef.current = ws
 
       ws.onopen = () => {
-        if (socketRef.current !== ws) {
-          ws.close()
-          return
-        }
-        if (forceLogoutReceivedRef.current) {
+        if (socketRef.current !== ws || forceLogoutReceivedRef.current) {
           ws.close()
           return
         }
@@ -724,13 +697,8 @@ export default function App() {
 
       ws.onmessage = (event) => {
         if (socketRef.current !== ws) return
-
         let message
-        try {
-          message = JSON.parse(event.data)
-        } catch {
-          return
-        }
+        try { message = JSON.parse(event.data) } catch { return }
 
         if (message.type === 'registered') {
           console.log('[WS] registered:', message.id)
@@ -741,25 +709,17 @@ export default function App() {
           usersRef.current = online
           setUsers(online.filter(user => user.id !== socketIdRef.current))
           setSelected(current => online.find(user => user.id === current?.id) || null)
+          setChatOpen(current => online.some(user => user.id === current) ? current : null)
         } else if (message.type === 'typing') {
           const fromId = message.from
           const fromName = message.fromName
           const isTyping = message.isTyping
-
           if (typingTimeoutsRef.current[fromId]) {
             clearTimeout(typingTimeoutsRef.current[fromId])
             delete typingTimeoutsRef.current[fromId]
           }
-
           if (isTyping) {
-            setTypingUsers(prev => ({
-              ...prev,
-              [fromId]: {
-                name: fromName,
-                timestamp: Date.now()
-              }
-            }))
-
+            setTypingUsers(prev => ({ ...prev, [fromId]: { name: fromName, timestamp: Date.now() } }))
             typingTimeoutsRef.current[fromId] = setTimeout(() => {
               setTypingUsers(prev => {
                 const next = { ...prev }
@@ -775,15 +735,12 @@ export default function App() {
               return next
             })
           }
-
-          return
         } else if (message.type === 'offer' || message.type === 'answer' || message.type === 'ice-candidate') {
           transfers.handleSignal(message)
         } else if (message.type === 'error') {
           if (import.meta.env.DEV) console.error('[ws] error:', message.message)
           setError(message.message)
         } else if (message.type === 'force_logout') {
-          if (import.meta.env.DEV) console.log('[ws] force logout by admin')
           forceLogoutReceivedRef.current = true
           shouldReconnectRef.current = false
           if (reconnectTimerRef.current) {
@@ -797,52 +754,35 @@ export default function App() {
           setWsState('disconnected')
           setUsers([])
           setSocketId(null)
-          if (wsRef.current) {
-            wsRef.current.close(4001, 'Force logout')
-          }
+          wsRef.current?.close(4001, 'Force logout')
         } else if (message.type === 'renamed') {
-          if (import.meta.env.DEV) console.log('[ws] renamed to:', message.name)
           setName(message.name)
           setShowRename(false)
         } else if (message.type === 'chat') {
-          if (import.meta.env.DEV) console.log('[chat] received from:', message.fromName)
           const senderId = message.from
-          const senderName = message.fromName
-          const text = message.message
-          const timestamp = message.timestamp
-
-          setChatMessages(prev => {
-            const userMessages = prev[senderId] || []
-            return {
-              ...prev,
-              [senderId]: [...userMessages, { from: senderName, text, timestamp, fromId: senderId }]
-            }
-          })
-
+          setChatMessages(prev => ({
+            ...prev,
+            [senderId]: [...(prev[senderId] || []), {
+              from: message.fromName,
+              text: message.message,
+              timestamp: message.timestamp,
+              fromId: senderId
+            }]
+          }))
           if (chatOpenRef.current !== senderId) {
-            setUnreadCount(prev => ({
-              ...prev,
-              [senderId]: (prev[senderId] || 0) + 1
-            }))
+            setUnreadCount(prev => ({ ...prev, [senderId]: (prev[senderId] || 0) + 1 }))
           }
         } else if (message.type.startsWith('file-')) {
           transfers.handleRelay(message)
         }
       }
 
-      ws.onclose = (event) => {
-        console.log('[WS] close code:', event?.code, 'reason:', event?.reason || 'none')
-        handleSocketClosed(ws, event)
-      }
-
-      ws.onerror = (err) => {
-        console.warn('[WS] error:', err?.message || 'WebSocket encountered an error')
-      }
+      ws.onclose = (event) => handleSocketClosed(ws, event)
+      ws.onerror = (err) => console.warn('[WS] error:', err?.message || 'WebSocket encountered an error')
     }
 
     const handleOnline = () => {
       if (shouldReconnectRef.current && (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED)) {
-        console.log('[WS] online event detected, reconnecting immediately')
         reconnectAttemptRef.current = 0
         connect()
       }
@@ -850,62 +790,51 @@ export default function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && shouldReconnectRef.current && (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED)) {
-        console.log('[WS] tab became visible, checking connection')
         connect()
       }
     }
 
     window.addEventListener('online', handleOnline)
     document.addEventListener('visibilitychange', handleVisibility)
-
     shouldReconnectRef.current = true
     connect()
 
     return () => {
       shouldReconnectRef.current = false
-
       window.removeEventListener('online', handleOnline)
       document.removeEventListener('visibilitychange', handleVisibility)
-
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current)
         reconnectTimerRef.current = null
       }
-
       transfersRef.current = null
       queue.length = 0
       transfers.dispose()
       setSendingFiles([])
       setReceiving(null)
       setSelected(null)
-
+      setChatOpen(null)
       const ws = socketRef.current
       if (ws) {
         ws.onclose = null
         ws.onerror = null
         ws.onmessage = null
         ws.onopen = null
-        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
-          ws.close()
-        }
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close()
       }
       socketRef.current = null
       wsRef.current = null
     }
   }, [joined, fetchTurnServers, getPeerConfig, addSystemMessage])
 
-  useEffect(() => {
-    const urls = urlCacheRef.current
-    return () => {
-      urls.forEach(url => URL.revokeObjectURL(url))
-    }
-  }, [])
-
   const join = async (e) => {
     e.preventDefault()
-    if (!name.trim()) return
+    if (!name.trim()) {
+      setLoginError('Nama tampilan harus diisi.')
+      return
+    }
     if (!pin.trim()) {
-      setLoginError('PIN harus diisi.')
+      setLoginError('PIN akses harus diisi.')
       return
     }
     setLoginError('')
@@ -918,11 +847,11 @@ export default function App() {
       })
       const loginData = await loginRes.json().catch(() => null)
       if (!loginRes.ok || !loginData?.ok) {
-        setLoginError('PIN salah. Silakan coba lagi.')
+        setLoginError('PIN salah. Periksa kembali lalu coba lagi.')
         return
       }
     } catch {
-      setLoginError('Tidak dapat terhubung ke server. Silakan coba lagi.')
+      setLoginError('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.')
       return
     }
     forceLogoutReceivedRef.current = false
@@ -941,7 +870,7 @@ export default function App() {
   const handleRename = () => {
     const newName = renameValue.trim()
     if (!newName) {
-      setRenameError('Nama tidak boleh kosong')
+      setRenameError('Nama tidak boleh kosong.')
       return
     }
     if (newName === name) {
@@ -953,28 +882,20 @@ export default function App() {
     if (s && s.readyState === WebSocket.OPEN) {
       s.send(JSON.stringify({ type: 'rename', name: newName }))
     } else {
-      setRenameError('Belum terhubung ke server')
+      setRenameError('Belum terhubung ke server.')
     }
   }
 
   const handleLogout = () => {
-    // Stop typing before logout
     stopTyping()
-
-    // Stop reconnection attempts
     shouldReconnectRef.current = false
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current)
       reconnectTimerRef.current = null
     }
-    // Close WebSocket safely
-    if (wsRef.current) {
-      wsRef.current.close(4000, 'Manual logout')
-    }
-    // Clear session storage
+    wsRef.current?.close(4000, 'Manual logout')
     sessionStorage.removeItem('kirimin_username')
     sessionStorage.removeItem('kirimin_authenticated')
-    // Reset UI and login state
     setName('')
     setPin('')
     setLoginError('')
@@ -996,7 +917,6 @@ export default function App() {
   const processFileQueue = useCallback(async () => {
     if (isSendingRef.current) return
     isSendingRef.current = true
-
     try {
       while (fileQueueRef.current.length) {
         const { id, file, recipient } = fileQueueRef.current.shift()
@@ -1012,10 +932,14 @@ export default function App() {
           const route = await transfers.send(id, file, recipient.id, update)
           if (transfers !== transfersRef.current) continue
           update({ status: 'completed', sent: file.size })
-          setHistory(prev => [{ name: file.name, size: file.size, peer: recipient.name, time: Date.now(), type: 'sent' }, ...prev].slice(0, 20))
+          setHistory(prev => {
+            const next = [{ name: file.name, size: file.size, peer: recipient.name, time: Date.now(), type: 'sent' }, ...prev].slice(0, 20)
+            try { localStorage.setItem('kirimin_transfer_history', JSON.stringify(next)) } catch { /* ignore */ }
+            return next
+          })
           addSystemMessage(recipient.id, 'sent', file.name, file.size)
           setNotify({ type: 'success', message: `Berkas "${file.name}" diterima ${recipient.name} via ${route}.` })
-          setTimeout(() => setSendingFiles(prev => prev.filter(item => item.id !== id)), 2000)
+          setTimeout(() => setSendingFiles(prev => prev.filter(item => item.id !== id)), 2200)
         } catch (err) {
           if (transfers !== transfersRef.current) continue
           update({ status: 'failed', error: err.message })
@@ -1030,7 +954,7 @@ export default function App() {
   const handleFiles = useCallback((files, targetRecipient = null) => {
     const recipient = targetRecipient || selected
     if (!recipient) {
-      setNotify({ type: 'info', message: 'Pilih pengguna online terlebih dahulu sebelum mengirim berkas.' })
+      setNotify({ type: 'info', message: 'Pilih kontak online terlebih dahulu sebelum mengirim berkas.' })
       return
     }
     if (!files || files.length === 0) return
@@ -1043,552 +967,859 @@ export default function App() {
       sent: 0,
       connected: false,
       status: 'queued',
-      startTime: null,
       speed: 0,
       error: null
     }))
-
     fileQueueRef.current.push(...newFiles)
     setSendingFiles(prev => [...prev, ...newFiles])
     processFileQueue()
   }, [processFileQueue, selected])
 
-  const handleMainFileSelect = useCallback((event) => {
+  const handleFileInputChange = useCallback((event) => {
     const files = event.target.files
-    if (!selected) {
-      setNotify({
-        type: 'info',
-        message: 'Pilih pengguna online terlebih dahulu.'
-      })
-      event.target.value = ''
-      return
-    }
-
     if (files && files.length) {
       handleFiles(files, selected)
     }
-
     event.target.value = ''
   }, [selected, handleFiles])
 
-  const onDrop = useCallback((e) => { e.preventDefault(); if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files) }, [handleFiles])
-  const onDragOver = useCallback((e) => e.preventDefault(), [])
-
-  const downloadFile = async (file) => {
-    try {
-      const record = await getReceivedFile(file.id)
-      if (!record || !record.blob) {
-        setNotify({ type: 'error', message: 'Berkas tidak ditemukan.' })
-        return
-      }
-      const url = URL.createObjectURL(record.blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = record.name
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      await markDownloaded(record.id)
-      loadReceivedFiles()
-    } catch {
-      setNotify({ type: 'error', message: 'Gagal mengunduh berkas.' })
-    }
-  }
-
-  const deleteFile = async (file) => {
-    if (!window.confirm(`Hapus "${file.name}" dari notifikasi?`)) return
-    try {
-      await deleteReceivedFile(file.id)
-      loadReceivedFiles()
-    } catch {
-      setNotify({ type: 'error', message: 'Gagal menghapus berkas.' })
-    }
-  }
-
-  const undownloadedCount = receivedFiles.filter(f => !f.downloaded).length
-
-
-  const openChat = (user) => {
-    if (!user || user.id === socketId) return
-
-    const prevChatId = chatOpen
-    if (prevChatId) {
-      stopTyping()
-    }
-
+  const selectContact = useCallback((user) => {
+    if (!user || user.id === socketIdRef.current) return
+    if (chatOpenRef.current && chatOpenRef.current !== user.id) stopTyping()
     setSelected(user)
     setChatOpen(user.id)
     setUnreadCount(prev => ({ ...prev, [user.id]: 0 }))
-  }
+  }, [stopTyping])
+
+  const closeActiveConversation = useCallback(() => {
+    stopTyping()
+    setSelected(null)
+    setChatOpen(null)
+  }, [stopTyping])
 
   const sendChatMessage = () => {
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
     stopTyping()
-
     const text = chatInput.trim()
-    if (!text || !chatOpen) return
-
+    const targetId = selected?.id || chatOpen
+    if (!text || !targetId) return
     const s = socketRef.current
     if (!s || s.readyState !== WebSocket.OPEN) return
-
-    const recipient = users.find(u => u.id === chatOpen)
+    const recipient = users.find(u => u.id === targetId)
     if (!recipient) return
 
-    s.send(JSON.stringify({
-      type: 'chat',
-      to: chatOpen,
-      message: text
+    s.send(JSON.stringify({ type: 'chat', to: targetId, message: text }))
+    setChatMessages(prev => ({
+      ...prev,
+      [targetId]: [...(prev[targetId] || []), {
+        from: nameRef.current,
+        text,
+        timestamp: Date.now(),
+        fromId: socketIdRef.current
+      }]
     }))
-
-    setChatMessages(prev => {
-      const userMessages = prev[chatOpen] || []
-      return {
-        ...prev,
-        [chatOpen]: [...userMessages, { from: nameRef.current, text, timestamp: Date.now(), fromId: socketIdRef.current }]
-      }
-    })
-
     setChatInput('')
   }
 
-  const MAX_VISIBLE_PROGRESS = 10
-  const activeFiles = sendingFiles.filter(f => ['connecting', 'sending', 'confirming', 'completed', 'failed'].includes(f.status))
-  const queuedFiles = sendingFiles.filter(f => f.status === 'queued')
-  const visibleProgress = [
-    ...activeFiles.filter(item => item.status !== 'failed'),
-    ...activeFiles.filter(item => item.status === 'failed').reverse()
-  ].slice(0, MAX_VISIBLE_PROGRESS)
-  const queuedCount = queuedFiles.length
+  const handleStageDragEnter = (e) => {
+    e.preventDefault()
+    if (!selected) return
+    dragDepthRef.current += 1
+    setIsDraggingOver(true)
+  }
 
-  const chatUser = users.find(u => u.id === chatOpen)
-  const currentChatMessages = chatOpen ? (chatMessages[chatOpen] || []) : []
+  const handleStageDragLeave = (e) => {
+    e.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setIsDraggingOver(false)
+  }
 
-  const handleChatFileSelect = useCallback((event) => {
-    const files = event.target.files
-    if (!files || files.length === 0) return
+  const handleStageDragOver = (e) => {
+    e.preventDefault()
+  }
 
-    if (!chatUser) {
-      setNotify({
-        type: 'error',
-        message: 'Penerima chat tidak tersedia.'
-      })
-      event.target.value = ''
-      return
+  const handleStageDrop = (e) => {
+    e.preventDefault()
+    dragDepthRef.current = 0
+    setIsDraggingOver(false)
+    if (selected && e.dataTransfer?.files?.length) {
+      handleFiles(e.dataTransfer.files, selected)
     }
+  }
 
-    handleFiles(files, chatUser)
-    event.target.value = ''
-  }, [chatUser, handleFiles])
+  if (!joined) {
+    return (
+      <main className={`login-page ${dark ? 'dark' : ''}`}>
+        <header className="login-header">
+          <Logo dark={dark} />
+          <button
+            className="icon-btn"
+            onClick={() => setDark(d => !d)}
+            aria-label={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'}
+            title={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'}
+          >
+            {dark ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+        </header>
 
-  if (!joined) return <main className={`login ${dark ? 'dark' : ''}`}>
-    <header className="login-header"><div className="brand-group"><Logo dark={dark} /></div><ThemeToggle dark={dark} onClick={() => setDark(d => !d)} /></header>
-    <div className="login-shell">
-      <div className="login-kicker"><span className="kicker-dot" /> Berbagi langsung, lebih sederhana</div>
-      <h1>Kirim berkas<br /><em>tanpa perantara.</em></h1>
-      <p>Transfer file langsung dari browser ke browser. Cepat, aman, tanpa menyimpan file di server.</p>
-      <form onSubmit={join}>
-        <label htmlFor="display-name">Nama Anda</label>
-        <input id="display-name" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Masukkan nama Anda" maxLength="32" autoComplete="off" />
-        <label htmlFor="display-pin">PIN</label>
-        <input id="display-pin" type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Masukkan PIN" maxLength="8" autoComplete="off" />
-        {loginError && <div className="login-error">{loginError}</div>}
-        <button type="submit">Mulai Berbagi <span>→</span></button>
-      </form>
-      <div className="trust-row"><span><IconCheck /> P2P langsung</span><span><IconCheck /> Tanpa upload server</span><span><IconCheck /> Gratis digunakan</span></div>
-    </div>
-    <div className="login-orbit orbit-one" /><div className="login-orbit orbit-two" />
-    <footer className="site-footer"><span>Kirimin — Berbagi Berkas Langsung</span></footer>
-  </main>
+        <section className="login-main">
+          <div className="login-copy">
+            <h1>
+              Kirim pesan dan berkas <strong>tanpa perantara.</strong>
+            </h1>
+            <p className="login-lead">
+              Berbagi berkas dan bertukar pesan langsung antar browser dengan koneksi WebRTC terenkripsi, tanpa mengunggah file ke server.
+            </p>
+            <ul className="login-points">
+              <li>
+                <span className="login-point-icon"><Lightning size={18} weight="duotone" /></span>
+                <span>Koneksi langsung kecepatan penuh di jaringan lokal maupun internet</span>
+              </li>
+              <li>
+                <span className="login-point-icon"><LockSimple size={18} weight="duotone" /></span>
+                <span>Transfer end-to-end tanpa menyimpan berkas di server</span>
+              </li>
+              <li>
+                <span className="login-point-icon"><PaperPlaneRight size={18} weight="duotone" /></span>
+                <span>Pesan instan dan pengiriman banyak berkas dalam satu ruang</span>
+              </li>
+            </ul>
+          </div>
+
+          <div className="login-card">
+            <h2 className="login-card-title">Masuk ke Ruang Berbagi</h2>
+            <p className="login-card-sub">Masukkan nama tampilan dan PIN akses untuk terhubung dengan pengguna lain.</p>
+            <form onSubmit={join}>
+              <div className="field-group">
+                <label htmlFor="display-name">Nama Tampilan</label>
+                <input
+                  id="display-name"
+                  autoFocus
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Contoh: Darfin"
+                  maxLength="32"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="display-pin">PIN Akses</label>
+                <input
+                  id="display-pin"
+                  type="password"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  placeholder="Masukkan PIN"
+                  maxLength="8"
+                  autoComplete="off"
+                />
+              </div>
+              {loginError && (
+                <div className="login-error" role="alert">
+                  <WarningCircle size={17} weight="fill" />
+                  <span>{loginError}</span>
+                </div>
+              )}
+              <button type="submit" className="btn-primary-full">
+                <span>Mulai Berbagi</span>
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <footer className="site-footer">
+          Kirimin | Berbagi Pesan & Berkas P2P
+        </footer>
+      </main>
+    )
+  }
+
+  const activeRecipient = selected
+  const undownloadedCount = receivedFiles.filter(f => !f.downloaded).length
+  const filteredUsers = users.filter(u =>
+    u.name.toLowerCase().includes(contactQuery.trim().toLowerCase())
+  )
+  const currentChatMessages = activeRecipient ? (chatMessages[activeRecipient.id] || []) : []
+  const activeOutgoing = sendingFiles.filter(f =>
+    (!activeRecipient || f.recipient.id === activeRecipient.id) &&
+    ['connecting', 'sending', 'confirming', 'completed', 'failed'].includes(f.status)
+  )
+  const queuedCount = sendingFiles.filter(f =>
+    (!activeRecipient || f.recipient.id === activeRecipient.id) && f.status === 'queued'
+  ).length
+  const showIncoming = receiving && (!activeRecipient || receiving.from === activeRecipient.id)
 
   const recvPercent = receiving?.size ? Math.min(100, Math.round((receiving.received / receiving.size) * 100)) : 0
   const recvSpeed = receiving ? formatSpeed(receiving.speed || 0) : ''
-  const recvETA = (receiving && receiving.speed > 0 && receiving.received < receiving.size) ? Math.ceil((receiving.size - receiving.received) / receiving.speed) + 's' : ''
+  const recvETA = (receiving && receiving.speed > 0 && receiving.received < receiving.size)
+    ? `${Math.ceil((receiving.size - receiving.received) / receiving.speed)}s`
+    : ''
 
-  return <main className={`app ${dark ? 'dark' : ''}`}>
-    <header>
-       <div className="brand-wrap"><Logo dark={dark} /></div>
-      <div className="profile">
-        <span className="connection-status">
-          <span className={`dot ${wsState === 'connected' ? '' : 'pulse'}`} style={wsState !== 'connected' ? { background: '#e7a43c', boxShadow: '0 0 0 3px rgba(231,164,60,.14)' } : {}} />
-          {wsState === 'connected' ? 'Terhubung' : wsState === 'connecting' || wsState === 'reconnecting' ? 'Menghubungkan...' : 'Terputus'}
-        </span>
-        <div className="profile-container" ref={profileContainerRef}>
-          <button className="profile-trigger" onClick={() => { setShowProfile(!showProfile); setShowNotifications(false); }}>
-            <span className="name-badge">{initials(name)} <b>{name}</b></span>
+  return (
+    <div className={`app-shell ${dark ? 'dark' : ''}`}>
+      <header className="topbar">
+        <Logo dark={dark} />
+        <div className="topbar-actions">
+          <span className="status-pill" title="Status koneksi server signaling">
+            <span className={`status-dot ${wsState === 'connected' ? '' : wsState === 'disconnected' ? 'offline' : 'reconnecting'}`} />
+            <span className="status-text">
+              {wsState === 'connected' ? 'Terhubung' : wsState === 'disconnected' ? 'Terputus' : 'Menghubungkan...'}
+            </span>
+          </span>
+
+          <button
+            className="icon-btn"
+            onClick={() => { setShowFileManager(true); setShowNotifications(false); setShowProfile(false) }}
+            aria-label="Kelola berkas diterima"
+            title="Kelola berkas diterima"
+          >
+            <FolderOpen size={19} />
+            {receivedFiles.length > 0 && (
+              <span className="badge-count">{receivedFiles.length > 99 ? '99+' : receivedFiles.length}</span>
+            )}
           </button>
-          {showProfile && (
-            <div className="profile-dropdown">
-              <div className="dropdown-info"><b>{name}</b><small><span className="dot" /> Online</small></div>
-              <button className="dropdown-item" onClick={() => { setShowRename(true); setRenameValue(name); setShowProfile(false); }}><span>✏️</span> Ganti Nama</button>
-              <button className="dropdown-item" onClick={handleLogout}><span>🚪</span> Logout</button>
-            </div>
-          )}
-        </div>
-        <div className="notification-wrap" ref={notificationWrapRef}>
-          <button className="notification-trigger" onClick={() => { setShowNotifications(!showNotifications); setShowProfile(false); }} aria-label="Notifikasi" title="Notifikasi">
-            <IconBell hasNew={undownloadedCount > 0} />
-            {undownloadedCount > 0 && <span className="notification-badge">{undownloadedCount > 9 ? '9+' : undownloadedCount}</span>}
-          </button>
-          {showNotifications && (
-            <div className="notification-dropdown">
-              <div className="notification-header">
-                <b>Notifikasi</b>
-                <div className="notification-header-actions">
-                  <span className="notification-count">{receivedFiles.length} berkas</span>
-                  <button className="notif-close-btn" onClick={() => setShowNotifications(false)} aria-label="Tutup notifikasi">×</button>
+
+          <div className="notification-wrap" ref={notificationWrapRef}>
+            <button
+              className="icon-btn"
+              onClick={() => { setShowNotifications(v => !v); setShowProfile(false) }}
+              aria-label="Notifikasi berkas"
+              title="Notifikasi berkas"
+            >
+              <Bell size={19} />
+              {undownloadedCount > 0 && (
+                <span className="badge-count">{undownloadedCount > 9 ? '9+' : undownloadedCount}</span>
+              )}
+            </button>
+            {showNotifications && (
+              <div className="dropdown-panel notification-dropdown">
+                <div className="notif-head">
+                  <b>Berkas Diterima ({receivedFiles.length})</b>
+                  <button className="modal-close" onClick={() => setShowNotifications(false)} aria-label="Tutup notifikasi">
+                    <X size={15} />
+                  </button>
                 </div>
-              </div>
-              {receivedFiles.length === 0 ? (
-                <div className="notification-empty">Belum ada berkas diterima</div>
-              ) : (
-                receivedFiles.map((file) => (
-                  <div key={file.id} className="notification-item">
-                    <div className="notification-file">
-                      <span className="notif-file-icon">{file.downloaded ? '🟢' : '🔵'}</span>
-                      <div className="notification-file-info">
-                        <b>{file.name}</b>
-                        <small>Dari: {file.sender}</small>
-                        <small>{formatSize(file.size)} • {formatRelativeTime(file.receivedAt)} • {file.downloaded ? 'Sudah diunduh' : 'Belum diunduh'}</small>
+                {receivedFiles.length === 0 ? (
+                  <p className="login-card-sub" style={{ textAlign: 'center', margin: '18px 0' }}>
+                    Belum ada berkas yang diterima.
+                  </p>
+                ) : (
+                  <div className="notif-list">
+                    {receivedFiles.map(file => (
+                      <div key={file.id} className="notif-item">
+                        <div className="notif-item-row">
+                          <span className="file-bubble-icon" style={{ width: 32, height: 32 }}>
+                            <FileTypeIcon name={file.name} size={16} />
+                          </span>
+                          <div className="notif-item-info">
+                            <b>{file.name}</b>
+                            <small>Dari: {file.sender} · {formatSize(file.size)}</small>
+                            <small>{formatRelativeTime(file.receivedAt)} · {file.downloaded ? 'Sudah diunduh' : 'Belum diunduh'}</small>
+                          </div>
+                        </div>
+                        <div className="notif-actions">
+                          <button className="btn-sm primary" onClick={() => handleDownloadFile(file.id)}>
+                            <DownloadSimple size={14} weight="bold" />
+                            <span>Unduh</span>
+                          </button>
+                          <button className="btn-sm danger" onClick={() => handleDeleteFile(file.id)} aria-label={`Hapus ${file.name}`}>
+                            <Trash size={14} />
+                            <span>Hapus</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <div className="notification-actions">
-                      <button className="notif-btn download-btn" onClick={() => downloadFile(file)}>Download</button>
-                      <button className="notif-btn delete-btn" onClick={() => deleteFile(file)}>Hapus</button>
-                    </div>
+                    ))}
                   </div>
-                ))
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            className="icon-btn"
+            onClick={() => setDark(d => !d)}
+            aria-label={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'}
+            title={dark ? 'Gunakan tema terang' : 'Gunakan tema gelap'}
+          >
+            {dark ? <Sun size={19} /> : <Moon size={19} />}
+          </button>
+
+          <button
+            className="icon-btn"
+            onClick={() => window.location.reload()}
+            aria-label="Muat ulang aplikasi"
+            title="Muat ulang aplikasi"
+          >
+            <ArrowsClockwise size={19} />
+          </button>
+
+          <div className="profile-wrap" ref={profileContainerRef}>
+            <button
+              className="profile-btn"
+              onClick={() => { setShowProfile(v => !v); setShowNotifications(false) }}
+              aria-label="Menu profil"
+            >
+              <span className="avatar-pill">{initials(name)}</span>
+              <span className="profile-name">{name}</span>
+            </button>
+            {showProfile && (
+              <div className="dropdown-panel profile-dropdown">
+                <div className="dropdown-user">
+                  <b>{name}</b>
+                  <small><span className="status-dot" /> Online</small>
+                </div>
+                <button
+                  className="dropdown-action"
+                  onClick={() => { setShowRename(true); setRenameValue(name); setRenameError(''); setShowProfile(false) }}
+                >
+                  <PencilSimple size={16} />
+                  <span>Ganti Nama</span>
+                </button>
+                <button className="dropdown-action danger" onClick={handleLogout}>
+                  <SignOut size={16} />
+                  <span>Keluar</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="workspace-frame">
+        <div className={`workspace ${activeRecipient ? 'has-active' : ''}`}>
+          {/* Left Pane: Contacts & Activity */}
+          <aside className="contacts-pane" aria-label="Daftar pengguna online">
+            <div className="pane-head">
+              <div className="pane-title-row">
+                <h2>Pengguna Online</h2>
+                <span className="count-chip tabular">{users.length}</span>
+              </div>
+              <div className="search-box">
+                <span className="search-box-icon"><MagnifyingGlass size={15} /></span>
+                <input
+                  type="text"
+                  value={contactQuery}
+                  onChange={(e) => setContactQuery(e.target.value)}
+                  placeholder="Cari kontak..."
+                  aria-label="Cari pengguna online"
+                />
+              </div>
+            </div>
+
+            <div className="contacts-scroll">
+              {filteredUsers.length === 0 ? (
+                <div className="empty-contacts">
+                  <Users size={26} weight="duotone" />
+                  <p>
+                    {users.length === 0
+                      ? 'Menunggu pengguna lain bergabung ke ruang yang sama.'
+                      : 'Tidak ada nama kontak yang cocok.'}
+                  </p>
+                </div>
+              ) : (
+                filteredUsers.map(u => {
+                  const msgs = chatMessages[u.id] || []
+                  const lastMsg = msgs[msgs.length - 1]
+                  const isTyping = !!typingUsers[u.id]
+                  const unread = unreadCount[u.id] || 0
+                  let preview = 'Online, siap berkirim pesan & file'
+                  if (isTyping) preview = 'Sedang mengetik...'
+                  else if (lastMsg?.type === 'system') {
+                    preview = `${lastMsg.systemType === 'sent' ? 'Terkirim' : 'Diterima'}: ${lastMsg.fileName}`
+                  } else if (lastMsg?.text) {
+                    preview = lastMsg.text
+                  }
+
+                  return (
+                    <button
+                      key={u.id}
+                      className={`contact-item ${activeRecipient?.id === u.id ? 'active' : ''}`}
+                      onClick={() => selectContact(u)}
+                    >
+                      <span className="contact-avatar">
+                        {initials(u.name)}
+                        <span className="contact-online-dot" />
+                      </span>
+                      <span className="contact-meta">
+                        <span className="contact-top">
+                          <span className="contact-name">{u.name}</span>
+                          {lastMsg && <span className="contact-time tabular">{formatTime(lastMsg.timestamp)}</span>}
+                        </span>
+                        <span className={`contact-preview ${isTyping ? 'typing' : ''}`}>
+                          {preview}
+                        </span>
+                      </span>
+                      {unread > 0 && <span className="unread-pill tabular">{unread > 9 ? '9+' : unread}</span>}
+                    </button>
+                  )
+                })
               )}
             </div>
-          )}
-        </div>
-        <ThemeToggle dark={dark} onClick={() => setDark(d => !d)} />
-        <RefreshButton />
-      </div>
-    </header>
-    {showRename && (
-      <div className="modal-overlay" onClick={() => setShowRename(false)}>
-        <div className="modal-content" onClick={e => e.stopPropagation()}>
-          <div className="modal-header"><h3>Ganti Nama</h3><button onClick={() => setShowRename(false)}>×</button></div>
-          <div className="modal-body">
-            <p>Nama saat ini: <b>{name}</b></p>
-            <div className="input-group">
-              <label>Nama Baru</label>
-              <input autoFocus value={renameValue} onChange={e => { setRenameValue(e.target.value); setRenameError(''); }} placeholder="Ketik nama baru..." maxLength="30" onKeyDown={e => { if (e.key === 'Enter') handleRename(); if (e.key === 'Escape') setShowRename(false); }} />
-              {renameError && <small className="error-text">{renameError}</small>}
-            </div>
-          </div>
-          <div className="modal-footer"><button className="btn-secondary" onClick={() => setShowRename(false)}>Batal</button><button className="btn-primary" onClick={handleRename}>Simpan Nama</button></div>
-        </div>
-      </div>
-    )}
-    <section className="layout">
-      <aside>
-        <div className="sidebar-section">
-          <div className="sidebar-title">
-            <span>Berkas Diterima</span>
-            <button
-              onClick={() => setShowFileManager(true)}
-              className="file-manager-btn"
-              style={{ border: 'none', background: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 600, color: 'var(--primary)', textTransform: 'normal', letterSpacing: 'normal', padding: 0 }}
-            >
-              Kelola ({receivedFiles.length})
-            </button>
-          </div>
-        </div>
-        <div className="sidebar-section">
-          <div className="sidebar-title"><span>Pengguna Online</span><b>{users.length}</b></div>
-          {users.length === 0 && <p className="empty-hint">Menunggu pengguna lain bergabung…</p>}
-          {users.map((u) => (
-            <button key={u.id} className={`user-card ${selected?.id === u.id ? 'active' : ''}`} onClick={() => setSelected(u)}>
-              <span className="avatar">{initials(u.name)}</span><span className="user-details"><b>{u.name}</b><small><span className="dot" /> Online</small></span>
-              {unreadCount[u.id] > 0 && <span className="chat-unread-badge">{unreadCount[u.id] > 9 ? '9+' : unreadCount[u.id]}</span>}
-              <span className="chat-btn" role="button" tabIndex={0} onClick={(e) => { e.stopPropagation(); openChat(u); }} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); openChat(u); } }}>💬</span>
-            </button>
-          ))}
-        </div>
-        <div className="sidebar-section history-section">
-          <div className="sidebar-title"><span>Riwayat Transfer</span>{history.length > 0 && <button onClick={clearHistory} className="history-clear" style={{ border: 'none', background: 'none', cursor: 'pointer', fontSize: 11, fontWeight: 600, color: 'var(--muted)', textTransform: 'normal', letterSpacing: 'normal', padding: 0 }}>Hapus Riwayat</button>}</div>
-          {history.length === 0 && <p className="empty-hint">Belum ada aktivitas transfer</p>}
-          {history.map((h, i) => (
-            <div key={i} className={`history-card ${h.type}`}><span className="history-icon">{h.type === 'sent' ? '↑' : '↓'}</span><div><b>{h.name}</b><small>{h.type === 'sent' ? `Ke ${h.peer}` : `Dari ${h.peer}`} · {formatSize(h.size)} · {formatTime(h.time)}</small></div></div>
-          ))}
-        </div>
-      </aside>
-      <article>
-        <div className="eyebrow">TRANSFER AMAN P2P</div>
-        <h1>{selected ? <>Kirim ke <strong>{selected.name}</strong></> : <><span className="hero-icon"><IconCloud /></span>Pilih penerima</>}</h1>
-        <p className="sub">{selected ? 'Pilih satu atau beberapa berkas dari perangkat Anda.' : 'Pilih pengguna online untuk memulai transfer berkas langsung.'}</p>
-        <label
-          htmlFor="main-file-input"
-          className={`dropzone ${!selected ? 'disabled' : ''}`}
-          onDrop={onDrop}
-          onDragOver={onDragOver}
-          onClick={(e) => {
-            if (!selected) {
-              e.preventDefault()
-              setNotify({ type: 'info', message: 'Pilih pengguna online terlebih dahulu sebelum memilih berkas.' })
-            }
-          }}
-        >
-          <input
-            id="main-file-input"
-            type="file"
-            multiple
-            disabled={!selected}
-            className="main-file-input"
-            onChange={handleMainFileSelect}
-          />
-          <div className="drop-icon"><IconArrow /></div>
-          <div className="drop-content">
-            <b>{selected ? 'Tarik berkas ke sini' : 'Pilih penerima terlebih dahulu'}</b>
-            <span>{selected ? 'atau pilih berkas dari perangkat' : 'Daftar pengguna online ada di samping'}</span>
-            <small>Transfer langsung antar perangkat · Ukuran bebas</small>
-          </div>
-        </label>
-        {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError(null)} aria-label="Tutup pesan kesalahan">×</button></div>}
-        {visibleProgress.length > 0 && (
-          <div className="progress-list">
-            {visibleProgress.map(transfer => {
-              const percent = transfer.size > 0 ? Math.min(100, Math.round((transfer.sent / transfer.size) * 100)) : 0
-              const speed = transfer.speed > 0 ? formatSpeed(transfer.speed) : ''
-              const eta = transfer.speed > 0 && transfer.sent < transfer.size
-                ? Math.ceil((transfer.size - transfer.sent) / transfer.speed) + 's'
-                : ''
 
-              return (
-                <div key={transfer.id} className={`progress-card status-${transfer.status}`}>
-                  <div className="progress-head">
-                    <div className="progress-label">
-                      <span className={`dot ${transfer.connected ? 'ok' : 'pulse'}`} />
-                      <div>
-                        <span>
-                          {transfer.status === 'queued' && 'Menunggu'}
-                          {transfer.status === 'connecting' && (transfer.fallback ? 'Menghubungkan via relay' : 'Menghubungkan')}
-                          {transfer.status === 'sending' && (transfer.fallback ? 'Mengirim via Relay' : 'Mengirim berkas')}
-                          {transfer.status === 'confirming' && 'Menunggu konfirmasi penyimpanan'}
-                          {transfer.status === 'completed' && '✓ Selesai'}
-                          {transfer.status === 'failed' && '✗ Gagal'}
-                        </span>
-                        <b>{transfer.name}</b>
-                      </div>
-                    </div>
-                    {transfer.status === 'sending' && <strong>{percent}%</strong>}
-                    {transfer.status === 'completed' && <strong>100%</strong>}
-                    {transfer.status === 'failed' && (
-                      <button className="cancel-btn" onClick={() => cancelFile(transfer.id)}>Tutup</button>
+            {(history.length > 0 || receivedFiles.length > 0) && (
+              <div className="sidebar-footer">
+                <div className="sidebar-footer-head">
+                  <span>Aktivitas Terbaru</span>
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    {receivedFiles.length > 0 && (
+                      <button className="text-link-btn" onClick={() => setShowFileManager(true)}>
+                        Berkas ({receivedFiles.length})
+                      </button>
                     )}
-                    {['connecting', 'sending'].includes(transfer.status) && (
-                      <button
-                        onClick={() => cancelFile(transfer.id)}
-                        className="cancel-btn"
-                        style={{ fontSize: 10, padding: '2px 6px', background: 'var(--danger)', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontWeight: 600 }}
-                      >
-                        Batal
+                    {history.length > 0 && (
+                      <button className="text-link-btn muted" onClick={clearHistory}>
+                        Hapus
                       </button>
                     )}
                   </div>
-                  {(transfer.status === 'sending' || transfer.status === 'completed') && (
-                    <>
-                      <div className="track"><div style={{ width: `${percent}%` }} /></div>
-                      <div className="progress-meta">
-                        <span>{formatSize(transfer.sent)} dari {formatSize(transfer.size)}</span>
-                        {speed && <span>{speed}</span>}
-                        {eta && <span className="eta">Sisa {eta}</span>}
-                        {transfer.connected && (
-                          <span className={`conn ${transfer.routeType === 'turn' ? 'pulse' : 'ok'}`}>
-                            {transfer.routeType === 'lan' ? 'P2P Lokal (LAN)' : transfer.routeType === 'turn' ? 'P2P via TURN' : 'P2P Langsung'}
-                          </span>
-                        )}
-                        {transfer.fallback && <span className="conn pulse">Relay Server</span>}
+                </div>
+                {history.length > 0 && (
+                  <div className="history-mini-list">
+                    {history.slice(0, 4).map((h, i) => (
+                      <div key={i} className="history-mini-item">
+                        <span className={`history-dir ${h.type}`}>
+                          {h.type === 'sent' ? <UploadSimple size={13} weight="bold" /> : <DownloadSimple size={13} weight="bold" />}
+                        </span>
+                        <span className="history-mini-text">
+                          <b>{h.name}</b>
+                          <small className="tabular">
+                            {h.type === 'sent' ? `Ke ${h.peer}` : `Dari ${h.peer}`} · {formatSize(h.size)} · {formatTime(h.time)}
+                          </small>
+                        </span>
                       </div>
-                    </>
-                  )}
-                  {transfer.status === 'failed' && transfer.error && (
-                    <div className="progress-error">{transfer.error}</div>
-                  )}
-                </div>
-              )
-            })}
-            {queuedCount > 0 && visibleProgress.length >= MAX_VISIBLE_PROGRESS && (
-              <div className="queue-indicator">+ {queuedCount} file dalam antrean</div>
-            )}
-          </div>
-        )}
-        {receiving && (
-          <div className="progress-card">
-            <div className="progress-head"><div className="progress-label"><span className={`dot ${receiving?.connected ? 'ok' : 'pulse'}`} /><div><span>{receiving?.connected ? 'Menerima berkas' : receiving?.fallback ? 'Menerima via Relay' : 'Menunggu koneksi'}</span><b>{receiving?.name || 'Menyiapkan transfer'}</b></div></div><strong>{recvPercent}%</strong></div>
-            <div className="track"><div style={{ width: `${recvPercent}%` }} /></div>
-            <div className="progress-meta"><span>{formatSize(receiving.received)} dari {formatSize(receiving.size)}</span><span>{recvSpeed}</span>{recvETA && <span className="eta">Sisa {recvETA}</span>}<span className={`conn ${receiving?.connected && receiving.routeType !== 'turn' ? 'ok' : 'pulse'}`}>{receiving?.connected ? (receiving.routeType === 'lan' ? 'P2P Lokal (LAN)' : receiving.routeType === 'turn' ? 'P2P via TURN' : 'P2P Langsung') : receiving?.fallback ? 'Relay Server' : 'Menghubungkan…'}</span></div>
-          </div>
-        )}
-      </article>
-    </section>
-    <footer className="site-footer"><span>Kirimin — Berbagi Berkas Langsung</span></footer>
-    {notify && <div className={`toast ${notify.type}`} onClick={() => setNotify(null)}><span><IconCheck /></span>{notify.message}</div>}
-    {chatOpen && chatUser && (
-      <div className="chat-window" ref={chatContainerRef}>
-        <div className="chat-header">
-          <div className="chat-user-info">
-            <span className="avatar-small">{initials(chatUser.name)}</span>
-            <div>
-              <b>{chatUser.name}</b>
-              <small><span className="dot" /> Online</small>
-            </div>
-          </div>
-          <button onClick={() => setChatOpen(null)} className="chat-close">×</button>
-        </div>
-        <div className="chat-messages">
-          {currentChatMessages.length === 0 && (
-            <div className="chat-empty">Mulai percakapan dengan {chatUser.name}</div>
-          )}
-          {currentChatMessages.map((msg, i) => {
-            if (msg.type === 'system') {
-              return (
-                <div key={i} className="chat-message system">
-                  <div className="chat-message-content">
-                    <div className="system-icon">{msg.systemType === 'sent' ? '📎' : '📥'}</div>
-                    <div className="system-text">
-                      <b>{msg.systemType === 'sent' ? 'File dikirim' : 'File diterima'}</b>
-                      <span>{msg.fileName} · {formatSize(msg.fileSize)}</span>
-                    </div>
-                    <small className="chat-time">{formatTime(msg.timestamp)}</small>
+                    ))}
                   </div>
-                </div>
-              )
-            }
-            return (
-              <div key={i} className={`chat-message ${msg.fromId === socketId ? 'sent' : 'received'}`}>
-                <div className="chat-message-content">
-                  <small className="chat-sender">{msg.from}</small>
-                  <p>{msg.text}</p>
-                  <small className="chat-time">{formatTime(msg.timestamp)}</small>
-                </div>
+                )}
               </div>
-            )
-          })}
-          {chatOpen && typingUsers[chatOpen] && (
-            <div className="typing-indicator">
-              <span className="typing-dot"></span>
-              <span className="typing-dot"></span>
-              <span className="typing-dot"></span>
-              <span className="typing-text">{typingUsers[chatOpen].name} sedang mengetik.</span>
-            </div>
-          )}
-        </div>
-        <div className="chat-input-container">
-          <label
-            htmlFor="chat-file-input"
-            className="chat-attach-btn"
-            aria-label="Kirim berkas"
-            title="Kirim berkas"
+            )}
+          </aside>
+
+          {/* Right Pane: Unified Messaging + File Dropzone Stage */}
+          <section
+            className="stage-pane"
+            onDragEnter={handleStageDragEnter}
+            onDragLeave={handleStageDragLeave}
+            onDragOver={handleStageDragOver}
+            onDrop={handleStageDrop}
           >
-            📎
-          </label>
-          <input
-            id="chat-file-input"
-            ref={chatFileInputRef}
-            type="file"
-            multiple
-            className="chat-file-input"
-            onChange={handleChatFileSelect}
-          />
-          <input
-            type="text"
-            placeholder="Tulis pesan..."
-            value={chatInput}
-            onChange={handleChatInput}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault()
-                sendChatMessage()
-              }
-            }}
-            autoFocus
-          />
-          <button onClick={sendChatMessage} disabled={!chatInput.trim()} className="chat-send-btn">Kirim</button>
-        </div>
-      </div>
-    )}
-    {showDownloadPanel && receivedFiles.length > 0 && (
-      <div className="download-panel">
-        <div className="download-panel-header"><div><span className="received-check"><IconCheck /></span><div><b>Berkas berhasil diterima</b><small>{receivedFiles.length} berkas tersedia di notifikasi</small></div></div><button onClick={() => { setShowDownloadPanel(false); }} aria-label="Tutup panel">×</button></div>
-        {receivedFiles.map((file) => (
-          <div key={file.id} className="download-item">
-            <div className="download-info"><b>{file.name}</b><small>{formatSize(file.size)} · Dari: {file.sender}</small></div>
-            <button className="download-btn" onClick={() => downloadFile(file)}>Download <IconDownload /></button>
-          </div>
-        ))}
-        <div className="download-panel-hint">Berkas sudah tersimpan dan bisa kamu lihat kembali di notifikasi.</div>
-      </div>
-    )}
-    {showFileManager && (
-      <div className="modal-overlay" onClick={() => setShowFileManager(false)}>
-        <div className="modal-content file-manager-modal" onClick={e => e.stopPropagation()}>
-          <div className="modal-header">
-            <div>
-              <h3 className="file-manager-title">Kelola Berkas</h3>
-              <small className="file-manager-meta">
-                {receivedFiles.length} berkas · {formatBytes(receivedFiles.reduce((acc, f) => acc + (f.size || 0), 0))}
-              </small>
-            </div>
-            <button onClick={() => setShowFileManager(false)} aria-label="Tutup kelola berkas">×</button>
-          </div>
-          <div className="file-manager-search-wrap">
             <input
-              type="text"
-              placeholder="Cari berkas..."
-              value={fileSearchQuery}
-              onChange={(e) => setFileSearchQuery(e.target.value)}
-              className="file-manager-search-input"
+              id="main-file-input"
+              type="file"
+              multiple
+              disabled={!activeRecipient}
+              className="sr-only-input"
+              onChange={handleFileInputChange}
             />
-          </div>
-          <div className="modal-body file-manager-body">
-            {(() => {
-              const filtered = receivedFiles.filter(f =>
-                f.name.toLowerCase().includes(fileSearchQuery.toLowerCase())
-              )
 
-              if (filtered.length === 0) {
-                return (
-                  <div className="file-manager-empty">
-                    {receivedFiles.length === 0 ? 'Belum ada file tersimpan' : 'Tidak ada berkas yang cocok'}
-                  </div>
-                )
-              }
-
-              return (
-                <div className="file-manager-list">
-                  {filtered.map((file) => (
-                    <div key={file.id} className="file-manager-item">
-                      <div className="file-manager-info">
-                        <b>{file.name}</b>
-                        <small>
-                          {formatBytes(file.size)} · {formatDate(file.receivedAt)} · Dari: {file.sender}
-                        </small>
+            {!activeRecipient ? (
+              <>
+                {showIncoming && (
+                  <div className="transfers-strip">
+                    <div className="transfer-card">
+                      <div className="transfer-top">
+                        <div className="transfer-title">
+                          <span className="transfer-title-icon"><FileTypeIcon name={receiving.name} /></span>
+                          <div className="transfer-title-text">
+                            <b>{receiving.name || 'Menyiapkan transfer'}</b>
+                            <small>{receiving.connected ? 'Menerima berkas' : receiving.fallback ? 'Menerima via Relay' : 'Menunggu koneksi'}</small>
+                          </div>
+                        </div>
+                        <strong className="transfer-percent tabular">{recvPercent}%</strong>
                       </div>
-                      <div className="file-manager-actions">
-                        <button
-                          onClick={() => handleDownloadFile(file.id)}
-                          className="file-manager-download-btn"
-                        >
-                          Download
-                        </button>
-                        <button
-                          onClick={() => handleDeleteFile(file.id)}
-                          className="file-manager-delete-btn"
-                        >
-                          Hapus
-                        </button>
+                      <div className="track"><div style={{ width: `${recvPercent}%` }} /></div>
+                      <div className="transfer-meta tabular">
+                        <div className="transfer-meta-left">
+                          <span>{formatSize(receiving.received)} / {formatSize(receiving.size)}</span>
+                          {recvSpeed && <span>{recvSpeed}</span>}
+                          {recvETA && <span>Sisa {recvETA}</span>}
+                        </div>
+                        <span className={`route-badge ${receiving.connected && receiving.routeType !== 'turn' ? '' : 'indirect'}`}>
+                          {receiving.connected ? routeLabel(receiving.routeType) : receiving.fallback ? 'Relay Server' : 'Menghubungkan...'}
+                        </span>
                       </div>
                     </div>
-                  ))}
+                  </div>
+                )}
+
+                <div className="stage-empty">
+                  <div className="stage-empty-icon">
+                    <PaperPlaneRight size={28} weight="duotone" />
+                  </div>
+                  <h2>Pilih kontak untuk mulai berbagi</h2>
+                  <p>
+                    Klik pengguna online di panel kiri untuk bertukar pesan dan mengirim berkas langsung dari browser ke browser.
+                  </p>
+                  {receivedFiles.length > 0 && (
+                    <button className="btn-secondary" onClick={() => setShowFileManager(true)}>
+                      Lihat Berkas Diterima ({receivedFiles.length})
+                    </button>
+                  )}
                 </div>
-              )
-            })()}
+              </>
+            ) : (
+              <>
+                <div className="stage-header">
+                  <div className="stage-peer">
+                    <button
+                      className="mobile-back-btn"
+                      onClick={closeActiveConversation}
+                      aria-label="Kembali ke daftar kontak"
+                    >
+                      <ArrowLeft size={18} />
+                    </button>
+                    <span className="contact-avatar" style={{ width: 38, height: 38 }}>
+                      {initials(activeRecipient.name)}
+                      <span className="contact-online-dot" />
+                    </span>
+                    <div className="stage-peer-meta">
+                      <h2>{activeRecipient.name}</h2>
+                      <small className={typingUsers[activeRecipient.id] ? 'typing' : ''}>
+                        {typingUsers[activeRecipient.id] ? 'Sedang mengetik...' : 'Online, siap kirim pesan & berkas'}
+                      </small>
+                    </div>
+                  </div>
+                  <label htmlFor="main-file-input" className="btn-send-file" style={{ cursor: 'pointer' }}>
+                    <UploadSimple size={16} weight="bold" />
+                    <span>Kirim Berkas</span>
+                  </label>
+                </div>
+
+                {error && (
+                  <div className="error-banner" role="alert">
+                    <span>{error}</span>
+                    <button onClick={() => setError(null)} aria-label="Tutup pesan kesalahan">
+                      <X size={16} />
+                    </button>
+                  </div>
+                )}
+
+                {(activeOutgoing.length > 0 || showIncoming || queuedCount > 0) && (
+                  <div className="transfers-strip">
+                    {activeOutgoing.map(transfer => {
+                      const percent = transfer.size > 0 ? Math.min(100, Math.round((transfer.sent / transfer.size) * 100)) : 0
+                      const speed = transfer.speed > 0 ? formatSpeed(transfer.speed) : ''
+                      const eta = transfer.speed > 0 && transfer.sent < transfer.size
+                        ? `${Math.ceil((transfer.size - transfer.sent) / transfer.speed)}s`
+                        : ''
+
+                      return (
+                        <div key={transfer.id} className={`transfer-card status-${transfer.status}`}>
+                          <div className="transfer-top">
+                            <div className="transfer-title">
+                              <span className="transfer-title-icon"><FileTypeIcon name={transfer.name} /></span>
+                              <div className="transfer-title-text">
+                                <b>{transfer.name}</b>
+                                <small>
+                                  {transfer.status === 'connecting' && (transfer.fallback ? 'Menghubungkan via relay...' : 'Menghubungkan langsung...')}
+                                  {transfer.status === 'sending' && 'Mengirim berkas'}
+                                  {transfer.status === 'confirming' && 'Menunggu konfirmasi penyimpanan'}
+                                  {transfer.status === 'completed' && 'Terkirim dan tersimpan'}
+                                  {transfer.status === 'failed' && 'Pengiriman gagal'}
+                                </small>
+                              </div>
+                            </div>
+                            <div className="transfer-right">
+                              {['sending', 'confirming', 'completed'].includes(transfer.status) && (
+                                <strong className="transfer-percent tabular">
+                                  {transfer.status === 'completed' ? '100%' : `${percent}%`}
+                                </strong>
+                              )}
+                              {['connecting', 'sending', 'failed'].includes(transfer.status) && (
+                                <button
+                                  className="transfer-cancel-btn"
+                                  onClick={() => cancelFile(transfer.id)}
+                                  aria-label={transfer.status === 'failed' ? 'Tutup kartu gagal' : 'Batalkan pengiriman'}
+                                  title={transfer.status === 'failed' ? 'Tutup' : 'Batal'}
+                                >
+                                  <X size={14} weight="bold" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {['sending', 'confirming', 'completed'].includes(transfer.status) && (
+                            <>
+                              <div className="track"><div style={{ width: `${transfer.status === 'completed' ? 100 : percent}%` }} /></div>
+                              <div className="transfer-meta tabular">
+                                <div className="transfer-meta-left">
+                                  <span>{formatSize(transfer.sent)} / {formatSize(transfer.size)}</span>
+                                  {speed && <span>{speed}</span>}
+                                  {eta && <span>Sisa {eta}</span>}
+                                </div>
+                                {transfer.connected && (
+                                  <span className={`route-badge ${transfer.routeType === 'turn' ? 'indirect' : ''}`}>
+                                    {routeLabel(transfer.routeType)}
+                                  </span>
+                                )}
+                                {transfer.fallback && <span className="route-badge indirect">Relay Server</span>}
+                              </div>
+                            </>
+                          )}
+
+                          {transfer.status === 'failed' && transfer.error && (
+                            <div className="transfer-error-text">{transfer.error}</div>
+                          )}
+                        </div>
+                      )
+                    })}
+
+                    {showIncoming && (
+                      <div className="transfer-card">
+                        <div className="transfer-top">
+                          <div className="transfer-title">
+                            <span className="transfer-title-icon"><FileTypeIcon name={receiving.name} /></span>
+                            <div className="transfer-title-text">
+                              <b>{receiving.name || 'Menyiapkan transfer'}</b>
+                              <small>{receiving.connected ? 'Menerima berkas' : receiving.fallback ? 'Menerima via Relay' : 'Menunggu koneksi'}</small>
+                            </div>
+                          </div>
+                          <strong className="transfer-percent tabular">{recvPercent}%</strong>
+                        </div>
+                        <div className="track"><div style={{ width: `${recvPercent}%` }} /></div>
+                        <div className="transfer-meta tabular">
+                          <div className="transfer-meta-left">
+                            <span>{formatSize(receiving.received)} / {formatSize(receiving.size)}</span>
+                            {recvSpeed && <span>{recvSpeed}</span>}
+                            {recvETA && <span>Sisa {recvETA}</span>}
+                          </div>
+                          <span className={`route-badge ${receiving.connected && receiving.routeType !== 'turn' ? '' : 'indirect'}`}>
+                            {receiving.connected ? routeLabel(receiving.routeType) : receiving.fallback ? 'Relay Server' : 'Menghubungkan...'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {queuedCount > 0 && (
+                      <div className="queue-note">+{queuedCount} berkas dalam antrean pengiriman</div>
+                    )}
+                  </div>
+                )}
+
+                <div className="feed-scroll">
+                  {currentChatMessages.length === 0 ? (
+                    <div className="drop-hint-card">
+                      <span className="drop-hint-icon">
+                        <CloudArrowUp size={24} weight="duotone" />
+                      </span>
+                      <b>Tarik berkas ke sini atau mulai chat</b>
+                      <p>
+                        Kirim pesan teks lewat kolom di bawah, atau jatuhkan foto, video, dan dokumen apa saja langsung ke area ini untuk {activeRecipient.name}.
+                      </p>
+                      <label htmlFor="main-file-input" className="btn-send-file" style={{ cursor: 'pointer', marginTop: 4 }}>
+                        <UploadSimple size={15} weight="bold" />
+                        <span>Pilih Berkas</span>
+                      </label>
+                    </div>
+                  ) : (
+                    currentChatMessages.map((msg, i) => {
+                      if (msg.type === 'system') {
+                        const isSent = msg.systemType === 'sent'
+                        const downloadable = !isSent && msg.recordId && receivedFiles.some(f => f.id === msg.recordId)
+                        return (
+                          <div key={i} className={`msg-row ${isSent ? 'sent' : 'received'}`}>
+                            <div className={`file-bubble ${isSent ? 'sent' : 'received'}`}>
+                              <span className="file-bubble-icon">
+                                <FileTypeIcon name={msg.fileName} size={20} />
+                              </span>
+                              <div className="file-bubble-info">
+                                <b>{msg.fileName}</b>
+                                <small className="tabular">
+                                  {isSent ? 'Berkas terkirim' : 'Berkas diterima'} · {formatSize(msg.fileSize)} · {formatTime(msg.timestamp)}
+                                </small>
+                              </div>
+                              {downloadable && (
+                                <button
+                                  className="file-bubble-dl"
+                                  onClick={() => handleDownloadFile(msg.recordId)}
+                                >
+                                  <DownloadSimple size={14} weight="bold" />
+                                  <span>Unduh</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      }
+
+                      const isSent = msg.fromId === socketId
+                      return (
+                        <div key={i} className={`msg-row ${isSent ? 'sent' : 'received'}`}>
+                          <div className="msg-bubble">
+                            <p>{msg.text}</p>
+                            <span className="msg-time tabular">{formatTime(msg.timestamp)}</span>
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+
+                  {typingUsers[activeRecipient.id] && (
+                    <div className="typing-row">
+                      <span className="typing-dots"><span /><span /><span /></span>
+                      <span>{typingUsers[activeRecipient.id].name} sedang mengetik...</span>
+                    </div>
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {isDraggingOver && (
+                  <div className="drag-overlay">
+                    <CloudArrowUp size={40} weight="duotone" color="var(--primary)" />
+                    <b>Lepas berkas untuk dikirim ke {activeRecipient.name}</b>
+                    <span>Mendukung pengiriman beberapa berkas sekaligus</span>
+                  </div>
+                )}
+
+                <div className="composer">
+                  <label
+                    htmlFor="main-file-input"
+                    className="composer-attach"
+                    aria-label="Lampirkan berkas"
+                    title="Lampirkan berkas"
+                  >
+                    <Paperclip size={20} />
+                  </label>
+                  <input
+                    type="text"
+                    className="composer-input"
+                    placeholder={`Tulis pesan ke ${activeRecipient.name}...`}
+                    value={chatInput}
+                    onChange={handleChatInput}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        sendChatMessage()
+                      }
+                    }}
+                  />
+                  <button
+                    onClick={sendChatMessage}
+                    disabled={!chatInput.trim()}
+                    className="composer-send"
+                    aria-label="Kirim pesan"
+                  >
+                    <PaperPlaneRight size={17} weight="fill" />
+                    <span>Kirim</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </main>
+
+      {notify && (
+        <div className={`toast ${notify.type}`} onClick={() => setNotify(null)} role="status">
+          {notify.type === 'error'
+            ? <WarningCircle size={20} weight="fill" color="var(--danger)" />
+            : <CheckCircle size={20} weight="fill" color={notify.type === 'info' ? 'var(--primary)' : 'var(--success)'} />}
+          <span>{notify.message}</span>
+        </div>
+      )}
+
+      {showRename && (
+        <div className="modal-overlay" onClick={() => setShowRename(false)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="rename-title">
+            <div className="modal-head">
+              <div>
+                <h3 id="rename-title">Ganti Nama</h3>
+                <small>Nama saat ini: {name}</small>
+              </div>
+              <button className="modal-close" onClick={() => setShowRename(false)} aria-label="Tutup">
+                <X size={16} />
+              </button>
+            </div>
+            <div className="field-group" style={{ marginBottom: 0 }}>
+              <label htmlFor="rename-input">Nama Baru</label>
+              <input
+                id="rename-input"
+                autoFocus
+                value={renameValue}
+                onChange={e => { setRenameValue(e.target.value); setRenameError('') }}
+                placeholder="Ketik nama baru..."
+                maxLength="30"
+                onKeyDown={e => {
+                  if (e.key === 'Enter') handleRename()
+                  if (e.key === 'Escape') setShowRename(false)
+                }}
+              />
+              {renameError && <span className="transfer-error-text" style={{ marginTop: 4 }}>{renameError}</span>}
+            </div>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setShowRename(false)}>Batal</button>
+              <button className="btn-primary" onClick={handleRename}>Simpan Nama</button>
+            </div>
           </div>
         </div>
-      </div>
-    )}
-  </main>
+      )}
+
+      {showFileManager && (
+        <div className="modal-overlay" onClick={() => setShowFileManager(false)}>
+          <div className="modal-card wide" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="fm-title">
+            <div className="modal-head">
+              <div>
+                <h3 id="fm-title">Berkas Diterima</h3>
+                <small className="tabular">
+                  {receivedFiles.length} berkas · {formatBytes(receivedFiles.reduce((acc, f) => acc + (f.size || 0), 0))}
+                </small>
+              </div>
+              <button className="modal-close" onClick={() => setShowFileManager(false)} aria-label="Tutup kelola berkas">
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="search-box">
+              <span className="search-box-icon"><MagnifyingGlass size={15} /></span>
+              <input
+                type="text"
+                placeholder="Cari berkas..."
+                value={fileSearchQuery}
+                onChange={(e) => setFileSearchQuery(e.target.value)}
+                aria-label="Cari berkas diterima"
+              />
+            </div>
+
+            <div className="file-manager-list">
+              {(() => {
+                const filtered = receivedFiles.filter(f =>
+                  f.name.toLowerCase().includes(fileSearchQuery.toLowerCase())
+                )
+                if (filtered.length === 0) {
+                  return (
+                    <div className="empty-contacts" style={{ margin: '12px 0' }}>
+                      <FolderOpen size={24} weight="duotone" />
+                      <p>{receivedFiles.length === 0 ? 'Belum ada berkas tersimpan di perangkat ini.' : 'Tidak ada berkas yang cocok.'}</p>
+                    </div>
+                  )
+                }
+                return filtered.map(file => (
+                  <div key={file.id} className="file-manager-row">
+                    <span className="file-bubble-icon">
+                      <FileTypeIcon name={file.name} size={18} />
+                    </span>
+                    <div className="file-manager-row-info">
+                      <b>{file.name}</b>
+                      <small className="tabular">
+                        {formatBytes(file.size)} · {formatDate(file.receivedAt)} · Dari: {file.sender}
+                      </small>
+                    </div>
+                    <div className="file-manager-row-actions">
+                      <button className="btn-sm primary" onClick={() => handleDownloadFile(file.id)}>
+                        <DownloadSimple size={14} weight="bold" />
+                        <span>Unduh</span>
+                      </button>
+                      <button className="btn-sm danger" onClick={() => handleDeleteFile(file.id)}>
+                        <Trash size={14} />
+                        <span>Hapus</span>
+                      </button>
+                    </div>
+                  </div>
+                ))
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
