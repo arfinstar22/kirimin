@@ -1,17 +1,33 @@
 // file-complete in the reverse direction is the relay receipt. Existing Workers
 // already forward this envelope, so the two deployments can roll out separately.
-const CONNECT_TIMEOUT = 15000
+const DIRECT_CONNECT_TIMEOUT = 5000
+const RELAY_CONNECT_TIMEOUT = 15000
 const IDLE_TIMEOUT = 180000
+const DIRECT_COOLDOWN = 60000
+const READ_BLOCK_SIZE = 1024 * 1024
+const DIRECT_HIGH_WATER = 2 * 1024 * 1024
+const RELAY_HIGH_WATER = 1024 * 1024
+const RELAY_CHUNK_SIZE = 262144
+const PROGRESS_BYTE_STEP = 262144
+const PROGRESS_TIME_STEP = 80
 const UNCONFIRMED = 'Penerima belum mengonfirmasi penyimpanan. Periksa perangkat penerima sebelum mengirim ulang.'
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 const sessionKey = (from, id) => JSON.stringify([from, id])
 
 function encode(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
   let text = ''
   for (let i = 0; i < bytes.length; i += 32768) {
     text += String.fromCharCode(...bytes.subarray(i, i + 32768))
   }
   return btoa(text)
+}
+
+function decode(base64) {
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64)
+  const binary = atob(base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
 }
 
 function writeSocket(socket, message) {
@@ -44,6 +60,8 @@ class Session {
     if (this.closed) return
     this.closed = true
     clearTimeout(this.timer)
+    this.wake?.()
+    this.wake = null
     this.onFinish(error)
     if (error) this.reject(error)
     else this.resolve()
@@ -57,6 +75,7 @@ export class FileTransfers {
     this.relay = new Map()
     this.outgoing = new Map()
     this.earlyIce = new Map()
+    this.directCooldown = new Map()
   }
 
   session(map, key) {
@@ -76,6 +95,12 @@ export class FileTransfers {
   bindPeer(s, from, id, initiator) {
     const peer = this.createPeer(initiator)
     s.peer = peer
+    // simple-peer-light destroys the whole peer if a single addIceCandidate call rejects.
+    if (peer._pc?.addIceCandidate) {
+      const addIce = peer._pc.addIceCandidate.bind(peer._pc)
+      peer._pc.addIceCandidate = candidate => addIce(candidate).catch(() => {})
+    }
+    peer.on('connect', () => this.directCooldown.delete(from))
     peer.on('error', err => s.finish(err))
     peer.on('close', () => s.finish(new Error(s.ended ? UNCONFIRMED : 'Koneksi langsung terputus.')))
     peer.on('signal', data => {
@@ -99,16 +124,27 @@ export class FileTransfers {
     s.bytes = 0
     s.started = Date.now()
     s.lastUpdate = 0
+    s.lastUpdateTime = 0
+    s.lastWatch = 0
+    s.lastWatchTime = 0
     this.receiveProgress(s)
   }
 
   receiveProgress(s) {
-    s.watch(IDLE_TIMEOUT, 'Penerimaan terhenti karena tidak ada kemajuan.')
-    if (s.bytes && s.bytes !== s.meta.size && s.bytes - s.lastUpdate < 262144) return
+    const now = Date.now()
+    if (s.bytes === 0 || s.bytes === s.meta.size || now - s.lastWatchTime >= 1000 || s.bytes - s.lastWatch >= PROGRESS_BYTE_STEP) {
+      s.lastWatch = s.bytes
+      s.lastWatchTime = now
+      s.watch(IDLE_TIMEOUT, 'Penerimaan terhenti karena tidak ada kemajuan.')
+    }
+    if (s.bytes && s.bytes !== s.meta.size &&
+        (now - s.lastUpdateTime < PROGRESS_TIME_STEP || s.bytes - s.lastUpdate < PROGRESS_BYTE_STEP) &&
+        now - s.lastUpdateTime < 250) return
     s.lastUpdate = s.bytes
+    s.lastUpdateTime = now
     this.progress(s, {
       name: s.meta.name, size: s.meta.size, received: s.bytes,
-      speed: 1000 * s.bytes / Math.max(1, Date.now() - s.started),
+      speed: 1000 * s.bytes / Math.max(1, now - s.started),
       connected: !!s.peer, fallback: !s.peer
     })
   }
@@ -174,7 +210,7 @@ export class FileTransfers {
             }
           } catch (err) { this.rejectReceive(s, err) }
         })
-        s.watch(CONNECT_TIMEOUT, 'Koneksi langsung kedaluwarsa.')
+        s.watch(DIRECT_CONNECT_TIMEOUT + 2000, 'Koneksi langsung kedaluwarsa.')
       }
       if (s) {
         s.peer.signal(data)
@@ -187,7 +223,7 @@ export class FileTransfers {
       } else if (type === 'ice-candidate') {
         let queued = this.earlyIce.get(key)
         if (!queued) {
-          queued = { items: [], timer: setTimeout(() => this.earlyIce.delete(key), CONNECT_TIMEOUT) }
+          queued = { items: [], timer: setTimeout(() => this.earlyIce.delete(key), DIRECT_CONNECT_TIMEOUT + 2000) }
           this.earlyIce.set(key, queued)
         }
         queued.items.push(data)
@@ -217,7 +253,7 @@ export class FileTransfers {
       s.finish(new Error(msg.error || 'Transfer dibatalkan.'))
     } else if (s.inbound) {
       try {
-        if (type === 'file-chunk') this.append(s, Uint8Array.from(atob(msg.chunk), c => c.charCodeAt(0)))
+        if (type === 'file-chunk') this.append(s, decode(msg.chunk))
         if (type === 'file-complete') void this.completeReceive(s)
       } catch (err) { this.rejectReceive(s, err) }
     } else if (type === 'file-accept') {
@@ -227,33 +263,70 @@ export class FileTransfers {
     }
   }
 
-  async stream(s, file, chunkSize, buffered, write, end, update) {
+  async stream(s, file, chunkSize, highWater, channel, buffered, write, end, update) {
     if (s.started || s.closed) return
     s.started = Date.now()
     let offset = 0
     let lastUpdate = 0
-    const activity = () => s.watch(IDLE_TIMEOUT, 'Pengiriman terhenti karena tidak ada kemajuan.')
+    let lastUpdateTime = s.started
+    let lastWatch = 0
+    let lastWatchTime = s.started
+    const blockSize = Math.max(chunkSize, READ_BLOCK_SIZE)
+    const lowThreshold = Math.min(512 * 1024, Math.floor(highWater / 2))
+    if (typeof channel?.bufferedAmountLowThreshold === 'number' &&
+        channel.bufferedAmountLowThreshold < lowThreshold) {
+      channel.bufferedAmountLowThreshold = lowThreshold
+    }
+    const activity = (force = false) => {
+      const now = Date.now()
+      if (!force && now - lastWatchTime < 1000 && offset - lastWatch < PROGRESS_BYTE_STEP) return
+      lastWatch = offset
+      lastWatchTime = now
+      s.watch(IDLE_TIMEOUT, 'Pengiriman terhenti karena tidak ada kemajuan.')
+    }
+    const waitDrain = () => new Promise(resolve => {
+      if (s.closed) return resolve()
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        channel?.removeEventListener?.('bufferedamountlow', finish)
+        if (s.wake === finish) s.wake = null
+        resolve()
+      }
+      s.wake = finish
+      channel?.addEventListener?.('bufferedamountlow', finish, { once: true })
+      const timer = setTimeout(finish, channel ? 10 : 8)
+    })
     try {
-      activity()
+      activity(true)
       update({ status: 'sending', sent: 0, speed: 0, connected: !!s.peer, fallback: !s.peer })
       while (offset < file.size && !s.closed) {
-        let previous = buffered()
-        while (!s.closed && previous > 1024 * 1024) {
-          await delay(20)
+        const block = new Uint8Array(await file.slice(offset, offset + blockSize).arrayBuffer())
+        if (s.closed || !block.byteLength) break
+        for (let pos = 0; pos < block.byteLength && !s.closed; pos += chunkSize) {
+          let previous = buffered()
+          while (!s.closed && previous > highWater) {
+            await waitDrain()
+            if (s.closed) return
+            const current = buffered()
+            if (current < previous) activity()
+            previous = current
+          }
           if (s.closed) return
-          const current = buffered()
-          if (current < previous) activity()
-          previous = current
-        }
-        if (s.closed) return
-        const chunk = await file.slice(offset, offset + chunkSize).arrayBuffer()
-        if (s.closed) return
-        write(chunk)
-        offset += chunk.byteLength
-        activity()
-        if (offset === file.size || offset - lastUpdate >= 262144) {
-          lastUpdate = offset
-          update({ sent: offset, speed: 1000 * offset / Math.max(1, Date.now() - s.started) })
+          const piece = block.subarray(pos, Math.min(pos + chunkSize, block.byteLength))
+          write(piece)
+          offset += piece.byteLength
+          activity()
+          const now = Date.now()
+          if (offset === file.size ||
+              (offset - lastUpdate >= PROGRESS_BYTE_STEP && now - lastUpdateTime >= PROGRESS_TIME_STEP) ||
+              now - lastUpdateTime >= 250) {
+            lastUpdate = offset
+            lastUpdateTime = now
+            update({ sent: offset, speed: 1000 * offset / Math.max(1, now - s.started) })
+          }
         }
       }
       if (s.closed) return
@@ -267,40 +340,46 @@ export class FileTransfers {
 
   async send(id, file, recipient, update) {
     const key = sessionKey(recipient, id)
-    const s = this.session(this.direct, key)
-    s.from = recipient
-    this.outgoing.set(id, s)
+    const failedAt = this.directCooldown.get(recipient)
+    const skipDirect = failedAt !== undefined && (Date.now() - failedAt) < DIRECT_COOLDOWN
     try {
       update({ status: 'connecting' })
-      try {
-        const peer = this.bindPeer(s, recipient, id, true)
-        peer.on('data', value => {
-          if (typeof value !== 'string' || s.closed) return
-          let msg
-          try { msg = JSON.parse(value) } catch { return }
-          if (msg?.type === 'file-ack' && s.ended) s.finish()
-          if (msg?.type === 'file-error') {
-            s.remoteError = true
-            s.finish(new Error(msg.error || 'Penerima gagal menyimpan berkas.'))
-          }
-        })
-        peer.on('connect', () => {
-          if (s.closed) return
-          try {
-            peer.send(JSON.stringify({ type: 'file-meta', name: file.name, size: file.size, mime: file.type }))
-            const max = peer._pc?.sctp?.maxMessageSize
-            const size = max > 0 ? Math.min(65536, max) : 16384
-            void this.stream(s, file, size, () => peer.bufferSize,
-              chunk => peer.send(chunk), () => peer.send(JSON.stringify({ type: 'file-end' })), update)
-          } catch (err) { s.finish(err) }
-        })
-        s.watch(CONNECT_TIMEOUT, 'Koneksi langsung tidak tersedia.')
-        await s.done
-        return 'langsung'
-      } catch (err) {
-        s.finish(err)
-        // After file-end the receiver may already have committed the file.
-        if (s.cancelled || s.remoteError || s.ended) throw err
+      if (!skipDirect) {
+        const s = this.session(this.direct, key)
+        s.from = recipient
+        this.outgoing.set(id, s)
+        try {
+          const peer = this.bindPeer(s, recipient, id, true)
+          peer.on('data', value => {
+            if (typeof value !== 'string' || s.closed) return
+            let msg
+            try { msg = JSON.parse(value) } catch { return }
+            if (msg?.type === 'file-ack' && s.ended) s.finish()
+            if (msg?.type === 'file-error') {
+              s.remoteError = true
+              s.finish(new Error(msg.error || 'Penerima gagal menyimpan berkas.'))
+            }
+          })
+          peer.on('connect', () => {
+            if (s.closed) return
+            try {
+              peer.send(JSON.stringify({ type: 'file-meta', name: file.name, size: file.size, mime: file.type }))
+              const max = peer._pc?.sctp?.maxMessageSize
+              const size = max > 0 ? Math.min(65536, max) : 16384
+              void this.stream(s, file, size, DIRECT_HIGH_WATER, peer._channel, () => peer.bufferSize,
+                chunk => peer.send(chunk), () => peer.send(JSON.stringify({ type: 'file-end' })), update)
+            } catch (err) { s.finish(err) }
+          })
+          s.watch(DIRECT_CONNECT_TIMEOUT, 'Koneksi langsung tidak tersedia.')
+          await s.done
+          return 'langsung'
+        } catch (err) {
+          const preConnectFailure = !s.started
+          s.finish(err)
+          // After file-end the receiver may already have committed the file.
+          if (s.cancelled || s.remoteError || s.ended) throw err
+          if (preConnectFailure) this.directCooldown.set(recipient, Date.now())
+        }
       }
 
       const relay = this.session(this.relay, key)
@@ -309,9 +388,9 @@ export class FileTransfers {
       const send = (type, payload) => writeSocket(socket, { type, target: recipient, sessionId: id, ...payload })
       try {
         update({ status: 'connecting', fallback: true, connected: false, sent: 0, speed: 0 })
-        relay.start = () => this.stream(relay, file, 65536, () => socket.bufferedAmount,
-          chunk => send('file-chunk', { chunk: encode(new Uint8Array(chunk)) }), () => send('file-complete'), update)
-        relay.watch(CONNECT_TIMEOUT, 'Penerima tidak menjawab tawaran relay.')
+        relay.start = () => this.stream(relay, file, RELAY_CHUNK_SIZE, RELAY_HIGH_WATER, null, () => socket.bufferedAmount,
+          chunk => send('file-chunk', { chunk: encode(chunk) }), () => send('file-complete'), update)
+        relay.watch(RELAY_CONNECT_TIMEOUT, 'Penerima tidak menjawab tawaran relay.')
         send('file-offer', { fileName: file.name, fileSize: file.size, mime: file.type })
         await relay.done
         return 'relay'
@@ -332,6 +411,7 @@ export class FileTransfers {
   }
 
   socketClosed() {
+    this.directCooldown.clear()
     for (const s of this.relay.values()) s.finish(new Error(s.ended ? UNCONFIRMED : 'Koneksi relay terputus.'))
   }
 
@@ -345,5 +425,6 @@ export class FileTransfers {
     }
     for (const entry of this.earlyIce.values()) clearTimeout(entry.timer)
     this.earlyIce.clear()
+    this.directCooldown.clear()
   }
 }

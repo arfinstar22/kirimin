@@ -183,3 +183,123 @@ test('relay detects an incomplete final file and never confirms it', async t => 
   assert.match(reported[0], /tidak lengkap/)
   assert.deepEqual(messages.filter(m => m.from === 'B').map(m => m.type), ['file-accept', 'file-error'])
 })
+
+test('failed direct connect cools down so next file uses relay immediately until socket resets', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+  let peerCalls = 0
+  const room = new SignalingRoom({}, {})
+  const sessions = new Map()
+  const saved = []
+  for (const id of ['A', 'B']) {
+    const user = { id, name: id, socket: { send(raw) {
+      const message = JSON.parse(raw)
+      queueMicrotask(() => {
+        if (message.type.startsWith('file-')) sessions.get(id).handleRelay(message)
+        else sessions.get(id).handleSignal(message)
+      })
+    } } }
+    room.users.set(id, user)
+    const socket = { readyState: 1, bufferedAmount: 0, send: raw => room.handleMessage(user, raw) }
+    sessions.set(id, new FileTransfers({
+      getSocket: () => socket,
+      createPeer: () => {
+        peerCalls++
+        const peer = new EventEmitter()
+        peer._pc = { sctp: { maxMessageSize: 4096 } }
+        peer.destroy = () => { peer.destroyed = true }
+        return peer
+      },
+      progress: noop, receiveError: noop,
+      received: row => saved.push(row), nameOf: sender => sender,
+      save: async row => row
+    }))
+  }
+  t.after(() => { for (const s of sessions.values()) s.dispose() })
+  const a = sessions.get('A')
+
+  const first = a.send('f1', sample(10), recipient, noop)
+  await waitTurn()
+  t.mock.timers.tick(5001)
+  await waitTurn()
+  assert.equal(await first, 'relay')
+  assert.equal(peerCalls, 1)
+
+  assert.equal(await a.send('f2', sample(10), recipient, noop), 'relay')
+  assert.equal(peerCalls, 1)
+
+  a.socketClosed()
+  const third = a.send('f3', sample(10), recipient, noop)
+  await waitTurn()
+  t.mock.timers.tick(5001)
+  await waitTurn()
+  assert.equal(await third, 'relay')
+  assert.equal(peerCalls, 2)
+  assert.equal(saved.length, 3)
+})
+
+test('multi-block relay transfer (>1MB) preserves exact bytes across 256KB chunks', async t => {
+  const { a, saved } = pair(t, { relayOnly: true })
+  const file = sample(1024 * 1024 + 300003, 'big.bin')
+  assert.equal(await a.send('big-relay', file, recipient, noop), 'relay')
+  assert.equal(saved.length, 1)
+  assert.deepEqual(await saved[0].blob.arrayBuffer(), await file.arrayBuffer())
+})
+
+test('non-fatal addIceCandidate failure does not abort direct connection', async t => {
+  const room = new SignalingRoom({}, {})
+  const peers = new Map()
+  const sessions = new Map()
+  const saved = []
+  let nextOffer = 0
+  for (const id of ['A', 'B']) {
+    const user = { id, name: id, socket: { send(raw) {
+      const message = JSON.parse(raw)
+      queueMicrotask(() => {
+        if (message.type.startsWith('file-')) sessions.get(id).handleRelay(message)
+        else sessions.get(id).handleSignal(message)
+      })
+    } } }
+    room.users.set(id, user)
+    const socket = { readyState: 1, bufferedAmount: 0, send: raw => room.handleMessage(user, raw) }
+    sessions.set(id, new FileTransfers({
+      getSocket: () => socket,
+      createPeer: initiator => {
+        const peer = new EventEmitter()
+        peer.bufferSize = 0
+        peer._pc = {
+          sctp: { maxMessageSize: 4096 },
+          addIceCandidate: () => Promise.reject(new Error('bad candidate'))
+        }
+        peer.destroy = () => { peer.destroyed = true }
+        peer.send = data => {
+          const remote = peer.remote
+          queueMicrotask(() => remote.emit('data', data))
+        }
+        peer.signal = signal => {
+          if (signal.candidate) void peer._pc.addIceCandidate(signal.candidate)
+          if (signal.type === 'offer') {
+            peer.remote = peers.get(signal.sdp)
+            peer.remote.remote = peer
+            queueMicrotask(() => peer.emit('signal', { type: 'answer', sdp: signal.sdp }))
+          } else if (signal.type === 'answer') {
+            queueMicrotask(() => peer.emit('connect'))
+          }
+        }
+        if (initiator) {
+          const sdp = String(++nextOffer)
+          peers.set(sdp, peer)
+          queueMicrotask(() => peer.emit('signal', { type: 'offer', sdp }))
+        }
+        return peer
+      },
+      progress: noop, receiveError: noop,
+      received: row => saved.push(row), nameOf: sender => sender,
+      save: async row => row
+    }))
+  }
+  t.after(() => { for (const s of sessions.values()) s.dispose() })
+  const a = sessions.get('A')
+  a.handleSignal({ type: 'ice-candidate', from: 'B', data: { transferId: 'ice', candidate: { candidate: 'bad' } } })
+  assert.equal(await a.send('ice', sample(128), recipient, noop), 'langsung')
+  assert.equal(saved.length, 1)
+})

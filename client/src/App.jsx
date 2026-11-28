@@ -33,9 +33,7 @@ function useMediaQuery(q) {
 
 const DEFAULT_STUN_SERVERS = [
   { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' }
+  { urls: 'stun:stun.l.google.com:19302' }
 ]
 
 async function logIceStats(peer, label) {
@@ -305,6 +303,7 @@ export default function App() {
   const typingTimerRef = useRef(null)
   const typingStateRef = useRef({ active: false, recipientId: null })
   const turnServersRef = useRef([])
+  const turnFetchStateRef = useRef('idle')
   const loadReceivedFiles = useCallback(async () => {
     try {
       const files = await getAllReceivedFiles()
@@ -339,6 +338,10 @@ export default function App() {
   }, [])
 
   const fetchTurnServers = useCallback(async () => {
+    if (turnFetchStateRef.current === 'loading') return
+    turnFetchStateRef.current = 'loading'
+    let serverServers = []
+    let nextState = 'idle'
     try {
       const baseUrl = SIGNALING_URL.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/?$/i, '')
       if (import.meta.env.DEV) console.log('[WebRTC] Fetching TURN credentials from:', `${baseUrl}/turn`)
@@ -353,11 +356,13 @@ export default function App() {
           const list = Array.isArray(raw) ? raw.flat() : [raw]
           const valid = list.filter(s => s && (s.urls || s.url))
           if (valid.length > 0) {
-            turnServersRef.current = valid
+            serverServers = valid
             if (import.meta.env.DEV) console.log('[WebRTC] TURN configuration loaded from server:', valid.length, 'servers')
           }
         }
+        nextState = 'loaded'
       } else {
+        if (res.status === 501) nextState = 'unconfigured'
         if (import.meta.env.DEV) console.log('[WebRTC] Server /turn returned status:', res.status)
       }
     } catch (err) {
@@ -369,9 +374,11 @@ export default function App() {
       const envServer = { urls: rawUrls }
       if (import.meta.env.VITE_TURN_USERNAME) envServer.username = import.meta.env.VITE_TURN_USERNAME
       if (import.meta.env.VITE_TURN_CREDENTIAL) envServer.credential = import.meta.env.VITE_TURN_CREDENTIAL
-      turnServersRef.current = [...(turnServersRef.current || []), envServer]
+      serverServers = [...serverServers, envServer]
       if (import.meta.env.DEV) console.log('[WebRTC] Loaded TURN from VITE env')
     }
+    if (serverServers.length > 0) turnServersRef.current = serverServers
+    turnFetchStateRef.current = nextState
   }, [])
 
   const getPeerConfig = useCallback((initiator = false) => {
@@ -582,6 +589,7 @@ export default function App() {
 
   useEffect(() => {
     if (!joined) return
+    if (turnFetchStateRef.current === 'idle') fetchTurnServers()
 
     const MAX_RECONNECT_DELAY = 30000
     const BASE_DELAY = 1000
@@ -877,7 +885,7 @@ export default function App() {
       socketRef.current = null
       wsRef.current = null
     }
-  }, [joined, getPeerConfig, addSystemMessage])
+  }, [joined, fetchTurnServers, getPeerConfig, addSystemMessage])
 
   useEffect(() => {
     const urls = urlCacheRef.current
