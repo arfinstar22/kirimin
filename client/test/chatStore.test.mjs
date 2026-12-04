@@ -13,7 +13,7 @@ import {
   resolvePeerKey,
   saveConversations
 } from '../src/storage/chatStore.js'
-import { SignalingRoom, resolveRoomObjectName, verifyClerkToken } from '../../server/src/index.js'
+import { SignalingRoom, isPublicRoomObject, resolveRoomObjectName, verifyClerkToken } from '../../server/src/index.js'
 
 function createMemoryStorage() {
   const map = new Map()
@@ -199,12 +199,36 @@ test('SignalingRoom handles clientId, ping/pong, chat id, and chat-delete forwar
   assert.equal(forwardedDelete.messageId, 'msg-123')
 })
 
-test('resolveRoomObjectName isolates public and valid private room codes', () => {
+test('resolveRoomObjectName isolates public shards and valid private room codes', () => {
   assert.equal(resolveRoomObjectName(null), 'public')
   assert.equal(resolveRoomObjectName('public'), 'public')
+  assert.equal(resolveRoomObjectName('public:1'), 'public')
+  assert.equal(resolveRoomObjectName('public:2'), 'public:2')
+  assert.equal(resolveRoomObjectName('public:20'), 'public:20')
+  assert.equal(resolveRoomObjectName('public:21'), null)
+  assert.equal(isPublicRoomObject('public'), true)
+  assert.equal(isPublicRoomObject('public:2'), true)
+  assert.equal(isPublicRoomObject('room:tim-desain_1'), false)
   assert.equal(resolveRoomObjectName('tim-desain_1'), 'room:tim-desain_1')
   assert.equal(resolveRoomObjectName('ab'), null)
   assert.equal(resolveRoomObjectName('bad/room?x'), null)
+})
+
+test('SignalingRoom set-visibility hides and restores user in users broadcast', () => {
+  const room = new SignalingRoom({}, {})
+  const inbox = { A: [], B: [] }
+  const userA = { id: 'sA', name: null, clientId: null, visible: true, socket: { send: raw => inbox.A.push(JSON.parse(raw)) } }
+  const userB = { id: 'sB', name: null, clientId: null, visible: true, socket: { send: raw => inbox.B.push(JSON.parse(raw)) } }
+
+  room.handleMessage(userA, JSON.stringify({ type: 'register', name: 'Darfin', clientId: 'cA', visible: false }))
+  room.handleMessage(userB, JSON.stringify({ type: 'register', name: 'Budi', clientId: 'cB', visible: true }))
+
+  assert.deepEqual(inbox.B.filter(m => m.type === 'users').at(-1).users, [
+    { id: 'sB', name: 'Budi', clientId: 'cB' }
+  ])
+
+  room.handleMessage(userA, JSON.stringify({ type: 'set-visibility', visible: true }))
+  assert.equal(inbox.B.filter(m => m.type === 'users').at(-1).users.length, 2)
 })
 
 test('verifyClerkToken rejects missing or malformed tokens', async () => {

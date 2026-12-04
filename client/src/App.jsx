@@ -10,6 +10,8 @@ import {
   CloudArrowUp,
   Copy,
   DownloadSimple,
+  Eye,
+  EyeSlash,
   File,
   FileArchive,
   FileImage,
@@ -27,6 +29,7 @@ import {
   PencilSimple,
   Plus,
   Prohibit,
+  ShieldCheck,
   SignOut,
   Sun,
   Trash,
@@ -55,10 +58,38 @@ import {
 
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'wss://kirimin-signaling.darfinstar.workers.dev/ws'
 const ACTIVE_ROOM_STORAGE_KEY = 'kirimin_active_room'
+const PUBLIC_VISIBLE_STORAGE_KEY = 'kirimin_public_visible'
+const BLOCKED_USERS_PREFIX = 'kirimin_blocked_v1:'
+const APPROVED_PUBLIC_PREFIX = 'kirimin_approved_public_v1:'
+
+function isPublicRoom(roomId) {
+  return roomId === 'public' || String(roomId || '').startsWith('public:')
+}
 
 function sanitizeRoomCode(raw) {
   const clean = String(raw || '').trim().replace(/\s+/g, '-')
+  if (clean === 'public' || /^public:([1-9]|1[0-9]|20)$/.test(clean)) return clean
   return /^[a-zA-Z0-9_-]{3,48}$/.test(clean) ? clean : null
+}
+
+function loadJsonArray(key) {
+  if (typeof window === 'undefined' || !key) return []
+  try {
+    const raw = localStorage.getItem(key)
+    const parsed = raw ? JSON.parse(raw) : []
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function saveJsonArray(key, list) {
+  if (typeof window === 'undefined' || !key) return
+  try {
+    localStorage.setItem(key, JSON.stringify(list))
+  } catch {
+    // Ignore storage quota errors.
+  }
 }
 
 function getApiBaseUrl() {
@@ -271,6 +302,12 @@ export default function App() {
   const [roomLabelInput, setRoomLabelInput] = useState('')
   const [roomModalError, setRoomModalError] = useState('')
   const [roomActionBusy, setRoomActionBusy] = useState(false)
+  const [publicVisible, setPublicVisible] = useState(() => (
+    typeof window === 'undefined' ? true : localStorage.getItem(PUBLIC_VISIBLE_STORAGE_KEY) !== 'false'
+  ))
+  const [blockedUsers, setBlockedUsers] = useState([])
+  const [approvedPublicPeers, setApprovedPublicPeers] = useState([])
+  const [showBlockedModal, setShowBlockedModal] = useState(false)
 
   const [users, setUsers] = useState([])
   const [contactQuery, setContactQuery] = useState('')
@@ -328,6 +365,9 @@ export default function App() {
   const conversationsRef = useRef(conversations)
   const activePeerKeyRef = useRef(activePeerKey)
   const activeSocketIdRef = useRef(null)
+  const publicVisibleRef = useRef(publicVisible)
+  const blockedUsersRef = useRef(blockedUsers)
+  const approvedPublicPeersRef = useRef(approvedPublicPeers)
   const prevChatScrollMetaRef = useRef({ peerKey: null, count: 0 })
   const [chatInput, setChatInput] = useState('')
   const [typingUsers, setTypingUsers] = useState({})
@@ -588,6 +628,7 @@ export default function App() {
         setShowRename(false)
         setShowFileManager(false)
         setShowRoomModal(false)
+        setShowBlockedModal(false)
         setOpenMsgMenuId(null)
         setConfirmModal(null)
       }
@@ -644,6 +685,8 @@ export default function App() {
     chatScopeRef.current = chatScopeKey
     clientIdRef.current = user.id || getOrCreateClientId(nameRef.current)
     const loadedConversations = loadConversations(chatScopeKey)
+    const loadedBlocked = loadJsonArray(`${BLOCKED_USERS_PREFIX}${user.id}`)
+    const loadedApproved = loadJsonArray(`${APPROVED_PUBLIC_PREFIX}${user.id}`)
     try {
       localStorage.setItem(ACTIVE_ROOM_STORAGE_KEY, roomId)
     } catch {
@@ -652,6 +695,8 @@ export default function App() {
     queueMicrotask(() => {
       if (!active) return
       setConversations(loadedConversations)
+      setBlockedUsers(loadedBlocked)
+      setApprovedPublicPeers(loadedApproved)
       setActivePeerKey(null)
       setTypingUsers({})
       setOpenMsgMenuId(null)
@@ -701,7 +746,7 @@ export default function App() {
           }
         } else {
           setRooms(list)
-          setRoomId(current => (current !== 'public' && !list.some(r => r.id === current) ? 'public' : current))
+          setRoomId(current => (!isPublicRoom(current) && !list.some(r => r.id === current) ? 'public' : current))
         }
       } catch (err) {
         if (import.meta.env.DEV) console.warn('[rooms] failed to load:', err?.message || err)
@@ -712,7 +757,7 @@ export default function App() {
   }, [joined, user?.id, apiFetch])
 
   useEffect(() => {
-    if (!joined || roomId === 'public') {
+    if (!joined || isPublicRoom(roomId)) {
       queueMicrotask(() => setRoomMembers([]))
       return
     }
@@ -742,6 +787,84 @@ export default function App() {
   useEffect(() => {
     nameRef.current = name
   }, [name])
+
+  useEffect(() => {
+    publicVisibleRef.current = publicVisible
+    try {
+      localStorage.setItem(PUBLIC_VISIBLE_STORAGE_KEY, String(publicVisible))
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [publicVisible])
+
+  useEffect(() => {
+    blockedUsersRef.current = blockedUsers
+    if (joined && user?.id) saveJsonArray(`${BLOCKED_USERS_PREFIX}${user.id}`, blockedUsers)
+  }, [blockedUsers, joined, user?.id])
+
+  useEffect(() => {
+    approvedPublicPeersRef.current = approvedPublicPeers
+    if (joined && user?.id) saveJsonArray(`${APPROVED_PUBLIC_PREFIX}${user.id}`, approvedPublicPeers)
+  }, [approvedPublicPeers, joined, user?.id])
+
+  const isPeerBlocked = useCallback((peer) => {
+    if (!peer) return false
+    const key = resolvePeerKey(conversationsRef.current, peer)
+    const cidKey = peer.clientId ? `cid:${peer.clientId}` : null
+    return blockedUsersRef.current.some(b => b.key === key || (cidKey && b.key === cidKey))
+  }, [])
+
+  const isPeerApprovedInPublic = useCallback((peerKey) => {
+    if (!isPublicRoom(roomId)) return true
+    if (!peerKey) return false
+    if (approvedPublicPeersRef.current.includes(peerKey)) return true
+    return Boolean(conversationsRef.current[peerKey]?.messages?.some(m => m.direction === 'sent'))
+  }, [roomId])
+
+  const approvePublicPeer = useCallback((peerKey) => {
+    if (!peerKey) return
+    setApprovedPublicPeers(prev => (prev.includes(peerKey) ? prev : [...prev, peerKey]))
+  }, [])
+
+  const rejectPublicPeer = useCallback((peerKey) => {
+    if (!peerKey) return
+    setConversations(prev => clearConversationMessages(prev, peerKey))
+    if (activePeerKeyRef.current === peerKey) setActivePeerKey(null)
+    setNotify({ type: 'info', message: 'Permintaan obrolan ditolak.' })
+  }, [])
+
+  const blockPeer = useCallback((peer) => {
+    if (!peer) return
+    const key = peer.peerKey || resolvePeerKey(conversationsRef.current, peer)
+    if (!key) return
+    setBlockedUsers(prev => {
+      if (prev.some(b => b.key === key)) return prev
+      return [{ key, name: peer.name || 'Pengguna', blockedAt: Date.now() }, ...prev]
+    })
+    setConversations(prev => clearConversationMessages(prev, key))
+    if (activePeerKeyRef.current === key) setActivePeerKey(null)
+    setNotify({ type: 'info', message: `${peer.name || 'Pengguna'} diblokir.` })
+  }, [])
+
+  const unblockPeer = useCallback((key) => {
+    setBlockedUsers(prev => prev.filter(b => b.key !== key))
+    setNotify({ type: 'success', message: 'Blokir pengguna dibuka.' })
+  }, [])
+
+  const togglePublicVisibility = useCallback(() => {
+    setPublicVisible(prev => {
+      const next = !prev
+      const s = socketRef.current
+      if (isPublicRoom(roomId) && s && s.readyState === WebSocket.OPEN) {
+        s.send(JSON.stringify({ type: 'set-visibility', visible: next }))
+      }
+      setNotify({
+        type: 'info',
+        message: next ? 'Anda sekarang tampil di daftar Publik.' : 'Mode sembunyi aktif: Anda tidak tampil di daftar Publik.'
+      })
+      return next
+    })
+  }, [roomId])
 
   useEffect(() => {
     if (!joined) return
@@ -888,7 +1011,12 @@ export default function App() {
         setWsState('connected')
         const cid = clientIdRef.current || getOrCreateClientId(nameRef.current)
         clientIdRef.current = cid
-        ws.send(JSON.stringify({ type: 'register', name: nameRef.current, clientId: cid }))
+        ws.send(JSON.stringify({
+          type: 'register',
+          name: nameRef.current,
+          clientId: cid,
+          visible: isPublicRoom(roomId) ? publicVisibleRef.current : true
+        }))
       }
 
       ws.onmessage = (event) => {
@@ -939,6 +1067,7 @@ export default function App() {
           })
         } else if (message.type === 'typing') {
           const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          if (isPeerBlocked(peer)) return
           const tKey = resolvePeerKey(conversationsRef.current, peer)
           const fromName = message.fromName || peer.name
           const isTyping = message.isTyping
@@ -964,6 +1093,13 @@ export default function App() {
             })
           }
         } else if (message.type === 'offer' || message.type === 'answer' || message.type === 'ice-candidate') {
+          const peer = findPeerMeta(message.from)
+          if (isPeerBlocked(peer)) return
+          const pKey = resolvePeerKey(conversationsRef.current, peer)
+          if (message.type === 'offer' && isPublicRoom(roomId) && !isPeerApprovedInPublic(pKey)) {
+            setNotify({ type: 'info', message: `${peer.name} di Ruang Publik ingin mengirim berkas. Setujui obrolan terlebih dahulu.` })
+            return
+          }
           transfers.handleSignal(message)
         } else if (message.type === 'error') {
           if (import.meta.env.DEV) console.error('[ws] error:', message.message)
@@ -995,6 +1131,7 @@ export default function App() {
           setShowRename(false)
         } else if (message.type === 'chat') {
           const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          if (isPeerBlocked(peer)) return
           setConversations(prev => {
             const targetKey = resolvePeerKey(prev, peer)
             const isActive = activePeerKeyRef.current === targetKey
@@ -1012,6 +1149,7 @@ export default function App() {
           })
         } else if (message.type === 'chat-delete') {
           const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          if (isPeerBlocked(peer)) return
           setConversations(prev => {
             const targetKey = resolvePeerKey(prev, peer)
             const { conversations: next, changed } = markMessageDeletedInConversations(
@@ -1025,6 +1163,35 @@ export default function App() {
           })
           setOpenMsgMenuId(current => (current === message.messageId ? null : current))
         } else if (message.type.startsWith('file-')) {
+          const peer = findPeerMeta(message.from)
+          if (isPeerBlocked(peer)) return
+          const pKey = resolvePeerKey(conversationsRef.current, peer)
+          if (message.type === 'file-offer' && isPublicRoom(roomId) && !isPeerApprovedInPublic(pKey)) {
+            try {
+              ws.send(JSON.stringify({
+                type: 'file-error',
+                target: message.from,
+                sessionId: message.sessionId,
+                error: 'Menunggu persetujuan penerima di ruang publik.'
+              }))
+            } catch { /* ignore */ }
+            setConversations(prev => {
+              const targetKey = resolvePeerKey(prev, peer)
+              const isActive = activePeerKeyRef.current === targetKey
+              return appendMessageToConversations(prev, peer, {
+                id: generateId(),
+                type: 'text',
+                direction: 'received',
+                from: peer.name,
+                fromId: message.from,
+                text: `[Permintaan kirim berkas: ${message.fileName || 'berkas'}]`,
+                timestamp: Date.now(),
+                deleted: false
+              }, { incrementUnread: !isActive }).conversations
+            })
+            setNotify({ type: 'info', message: `${peer.name} ingin mengirim berkas. Buka obrolan untuk menyetujui.` })
+            return
+          }
           transfers.handleRelay(message)
         }
       }
@@ -1078,7 +1245,7 @@ export default function App() {
       socketRef.current = null
       wsRef.current = null
     }
-  }, [joined, roomId, getToken, signOut, fetchTurnServers, getPeerConfig, addSystemMessage, findPeerMeta])
+  }, [joined, roomId, getToken, signOut, fetchTurnServers, getPeerConfig, addSystemMessage, findPeerMeta, isPeerBlocked, isPeerApprovedInPublic])
 
   const switchRoom = useCallback((nextRoom) => {
     const clean = nextRoom === 'public' ? 'public' : sanitizeRoomCode(nextRoom)
@@ -1241,6 +1408,7 @@ export default function App() {
   }, [addSystemMessage])
 
   const { onlineContacts, offlineContacts, allContacts, activeRecipient } = useMemo(() => {
+    const blockedKeys = new Set(blockedUsers.map(b => b.key))
     const memberRoleByUserId = new Map(roomMembers.map(m => [m.userId, m.role]))
     const online = users
       .map(u => {
@@ -1256,13 +1424,15 @@ export default function App() {
           conv
         }
       })
+      .filter(c => !blockedKeys.has(c.peerKey) && !(c.clientId && blockedKeys.has(`cid:${c.clientId}`)))
       .sort((a, b) => (b.conv?.updatedAt || 0) - (a.conv?.updatedAt || 0) || a.name.localeCompare(b.name))
 
     const onlinePeerKeySet = new Set(online.map(c => c.peerKey))
     const offlineMap = new Map()
 
     for (const conv of Object.values(conversations)) {
-      if (onlinePeerKeySet.has(conv.peerKey)) continue
+      if (onlinePeerKeySet.has(conv.peerKey) || blockedKeys.has(conv.peerKey)) continue
+      if (conv.peerClientId && blockedKeys.has(`cid:${conv.peerClientId}`)) continue
       if (conv.messages.length > 0 || conv.peerKey === activePeerKey) {
         offlineMap.set(conv.peerKey, {
           peerKey: conv.peerKey,
@@ -1276,11 +1446,11 @@ export default function App() {
       }
     }
 
-    if (roomId !== 'public') {
+    if (!isPublicRoom(roomId)) {
       for (const m of roomMembers) {
         if (m.userId === user?.id) continue
         const pKey = `cid:${m.userId}`
-        if (onlinePeerKeySet.has(pKey) || offlineMap.has(pKey)) continue
+        if (onlinePeerKeySet.has(pKey) || offlineMap.has(pKey) || blockedKeys.has(pKey)) continue
         offlineMap.set(pKey, {
           peerKey: pKey,
           id: null,
@@ -1304,7 +1474,7 @@ export default function App() {
       allContacts: combined,
       activeRecipient: active
     }
-  }, [users, conversations, activePeerKey, roomMembers, roomId, user?.id])
+  }, [users, conversations, activePeerKey, roomMembers, roomId, user?.id, blockedUsers])
 
   useEffect(() => {
     activeSocketIdRef.current = activeRecipient?.online ? activeRecipient.id : null
@@ -1317,6 +1487,7 @@ export default function App() {
       return
     }
     if (!files || files.length === 0) return
+    if (isPublicRoom(roomId) && recipient.peerKey) approvePublicPeer(recipient.peerKey)
     const newFiles = Array.from(files).map(file => ({
       id: generateId(),
       file,
@@ -1332,7 +1503,7 @@ export default function App() {
     fileQueueRef.current.push(...newFiles)
     setSendingFiles(prev => [...prev, ...newFiles])
     processFileQueue()
-  }, [processFileQueue, activeRecipient])
+  }, [processFileQueue, activeRecipient, roomId, approvePublicPeer])
 
   const handleFileInputChange = useCallback((event) => {
     const files = event.target.files
@@ -1364,6 +1535,7 @@ export default function App() {
     const s = socketRef.current
     if (!s || s.readyState !== WebSocket.OPEN) return
 
+    if (isPublicRoom(roomId) && activeRecipient.peerKey) approvePublicPeer(activeRecipient.peerKey)
     const msgId = generateId()
     s.send(JSON.stringify({ type: 'chat', id: msgId, to: activeRecipient.id, message: text }))
     setConversations(prev => {
@@ -1458,6 +1630,8 @@ export default function App() {
       } catch (err) {
         setNotify({ type: 'error', message: err.message || 'Gagal keluar dari ruang.' })
       }
+    } else if (action.kind === 'block-user') {
+      blockPeer(action.peer)
     }
   }
 
@@ -1489,6 +1663,13 @@ export default function App() {
 
   const currentChatMessages = activeRecipient ? (activeRecipient.conv?.messages || []) : []
   const isActiveTyping = !!(activeRecipient && typingUsers[activeRecipient.peerKey])
+  const needsPublicApproval = Boolean(
+    activeRecipient &&
+    isPublicRoom(roomId) &&
+    currentChatMessages.length > 0 &&
+    !approvedPublicPeers.includes(activeRecipient.peerKey) &&
+    !currentChatMessages.some(m => m.direction === 'sent')
+  )
 
   useEffect(() => {
     const prev = prevChatScrollMetaRef.current
@@ -1779,6 +1960,15 @@ export default function App() {
                   <PencilSimple size={16} />
                   <span>Ganti Nama Tampilan</span>
                 </button>
+                {blockedUsers.length > 0 && (
+                  <button
+                    className="dropdown-action"
+                    onClick={() => { setShowProfile(false); setShowBlockedModal(true) }}
+                  >
+                    <Prohibit size={16} />
+                    <span>Pengguna Diblokir ({blockedUsers.length})</span>
+                  </button>
+                )}
                 {totalChatThreads > 0 && (
                   <button
                     className="dropdown-action danger"
@@ -1807,9 +1997,9 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={roomId === 'public'}
-                  className={`room-tab ${roomId === 'public' ? 'active' : ''}`}
-                  onClick={() => switchRoom('public')}
+                  aria-selected={isPublicRoom(roomId)}
+                  className={`room-tab ${isPublicRoom(roomId) ? 'active' : ''}`}
+                  onClick={() => { if (!isPublicRoom(roomId)) switchRoom('public') }}
                 >
                   <Globe size={14} weight="bold" />
                   <span>Publik</span>
@@ -1817,10 +2007,10 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={roomId !== 'public'}
-                  className={`room-tab ${roomId !== 'public' ? 'active' : ''}`}
+                  aria-selected={!isPublicRoom(roomId)}
+                  className={`room-tab ${!isPublicRoom(roomId) ? 'active' : ''}`}
                   onClick={() => {
-                    if (roomId === 'public') {
+                    if (isPublicRoom(roomId)) {
                       if (rooms.length > 0) switchRoom(rooms[0].id)
                       else {
                         setRoomModalTab('create')
@@ -1839,11 +2029,34 @@ export default function App() {
                   }}
                 >
                   <LockSimple size={14} weight="bold" />
-                  <span>{roomId !== 'public' ? 'Privat' : 'Ruang Privat'}</span>
+                  <span>{!isPublicRoom(roomId) ? 'Privat' : 'Ruang Privat'}</span>
                 </button>
               </div>
 
-              {roomId !== 'public' && (
+              {isPublicRoom(roomId) ? (
+                <div className="public-privacy-bar">
+                  <select
+                    className="room-select"
+                    value={roomId}
+                    onChange={(e) => switchRoom(e.target.value)}
+                    aria-label="Pilih kanal ruang publik"
+                  >
+                    <option value="public">Publik #1 (Utama)</option>
+                    <option value="public:2">Publik #2</option>
+                    <option value="public:3">Publik #3</option>
+                  </select>
+                  <button
+                    type="button"
+                    className={`public-vis-btn ${publicVisible ? 'visible' : 'hidden'}`}
+                    onClick={togglePublicVisibility}
+                    title={publicVisible ? 'Tampil di daftar Publik (klik untuk sembunyi)' : 'Tersembunyi dari daftar Publik (klik untuk tampil)'}
+                    aria-label="Ubah visibilitas di ruang publik"
+                  >
+                    {publicVisible ? <Eye size={14} weight="bold" /> : <EyeSlash size={14} weight="bold" />}
+                    <span>{publicVisible ? 'Tampil' : 'Sembunyi'}</span>
+                  </button>
+                </div>
+              ) : (
                 <div className="private-room-bar">
                   <select
                     className="room-select"
@@ -1915,7 +2128,7 @@ export default function App() {
               )}
 
               <div className="pane-title-row">
-                <h2>{roomId === 'public' ? 'Pengguna Online (Publik)' : 'Anggota Online'}</h2>
+                <h2>{isPublicRoom(roomId) ? 'Pengguna Online (Publik)' : 'Anggota Ruang'}</h2>
                 <span className="count-chip tabular">{onlineContacts.length}</span>
               </div>
               <div className="search-box">
@@ -2080,6 +2293,18 @@ export default function App() {
                     </div>
                   </div>
                   <div className="stage-actions">
+                    {isPublicRoom(roomId) && (
+                      <button
+                        type="button"
+                        className="btn-clear-chat"
+                        onClick={() => setConfirmModal({ kind: 'block-user', peer: activeRecipient })}
+                        aria-label={`Blokir ${activeRecipient.name}`}
+                        title="Blokir pengguna ini"
+                      >
+                        <Prohibit size={16} />
+                        <span>Blokir</span>
+                      </button>
+                    )}
                     {currentChatMessages.length > 0 && (
                       <button
                         type="button"
@@ -2115,6 +2340,41 @@ export default function App() {
                     <button onClick={() => setError(null)} aria-label="Tutup pesan kesalahan">
                       <X size={16} />
                     </button>
+                  </div>
+                )}
+
+                {needsPublicApproval && (
+                  <div className="approval-banner" role="region" aria-label="Persetujuan obrolan publik">
+                    <div className="approval-copy">
+                      <ShieldCheck size={20} weight="duotone" color="var(--primary)" />
+                      <div>
+                        <b>Permintaan dari {activeRecipient.name}</b>
+                        <small>Di Ruang Publik, setujui dulu sebelum membalas atau menerima berkas.</small>
+                      </div>
+                    </div>
+                    <div className="approval-actions">
+                      <button
+                        type="button"
+                        className="btn-sm primary"
+                        onClick={() => approvePublicPeer(activeRecipient.peerKey)}
+                      >
+                        Terima
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm secondary"
+                        onClick={() => rejectPublicPeer(activeRecipient.peerKey)}
+                      >
+                        Tolak
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm danger"
+                        onClick={() => blockPeer(activeRecipient)}
+                      >
+                        Blokir
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -2389,10 +2649,12 @@ export default function App() {
                   <input
                     type="text"
                     className="composer-input"
-                    disabled={!activeRecipient.online}
-                    placeholder={activeRecipient.online
-                      ? `Tulis pesan ke ${activeRecipient.name}...`
-                      : `${activeRecipient.name} sedang offline (hanya mode baca)`}
+                    disabled={!activeRecipient.online || needsPublicApproval}
+                    placeholder={!activeRecipient.online
+                      ? `${activeRecipient.name} sedang offline (hanya mode baca)`
+                      : needsPublicApproval
+                        ? 'Setujui permintaan di atas untuk membalas'
+                        : `Tulis pesan ke ${activeRecipient.name}...`}
                     value={chatInput}
                     onChange={handleChatInput}
                     onKeyDown={(e) => {
@@ -2404,7 +2666,7 @@ export default function App() {
                   />
                   <button
                     onClick={sendChatMessage}
-                    disabled={!activeRecipient.online || !chatInput.trim()}
+                    disabled={!activeRecipient.online || needsPublicApproval || !chatInput.trim()}
                     className="composer-send"
                     aria-label="Kirim pesan"
                   >
@@ -2543,6 +2805,7 @@ export default function App() {
                   {confirmModal.kind === 'delete-file' && 'Hapus Berkas'}
                   {confirmModal.kind === 'delete-room' && 'Hapus Ruang Privat'}
                   {confirmModal.kind === 'leave-room' && 'Keluar dari Ruang'}
+                  {confirmModal.kind === 'block-user' && 'Blokir Pengguna'}
                 </h3>
                 {confirmModal.kind === 'clear-chat' && (
                   <small>Obrolan dengan {confirmModal.peerName}</small>
@@ -2552,6 +2815,9 @@ export default function App() {
                 )}
                 {(confirmModal.kind === 'delete-room' || confirmModal.kind === 'leave-room') && (
                   <small>{confirmModal.roomName}</small>
+                )}
+                {confirmModal.kind === 'block-user' && (
+                  <small>{confirmModal.peer?.name}</small>
                 )}
               </div>
               <button className="modal-close" onClick={() => setConfirmModal(null)} aria-label="Tutup">
@@ -2571,6 +2837,8 @@ export default function App() {
                 `Ruang "${confirmModal.roomName}" beserta daftar anggotanya akan dihapus permanen untuk semua orang.`}
               {confirmModal.kind === 'leave-room' &&
                 `Anda akan keluar dari ruang "${confirmModal.roomName}". Anda bisa bergabung lagi nanti lewat kode undangan.`}
+              {confirmModal.kind === 'block-user' &&
+                `${confirmModal.peer?.name} tidak akan bisa mengirim pesan maupun berkas ke Anda. Anda bisa membuka blokir kapan saja lewat menu profil.`}
             </p>
             <div className="modal-actions">
               <button className="btn-secondary" onClick={() => setConfirmModal(null)}>Batal</button>
@@ -2581,6 +2849,7 @@ export default function App() {
                 {confirmModal.kind === 'delete-file' && 'Hapus Permanen'}
                 {confirmModal.kind === 'delete-room' && 'Hapus Ruang'}
                 {confirmModal.kind === 'leave-room' && 'Keluar Ruang'}
+                {confirmModal.kind === 'block-user' && 'Blokir Pengguna'}
               </button>
             </div>
           </div>
@@ -2650,6 +2919,41 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showBlockedModal && (
+        <div className="modal-overlay" onClick={() => setShowBlockedModal(false)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="blocked-title">
+            <div className="modal-head">
+              <div>
+                <h3 id="blocked-title">Pengguna Diblokir</h3>
+                <small>{blockedUsers.length} pengguna diblokir</small>
+              </div>
+              <button className="modal-close" onClick={() => setShowBlockedModal(false)} aria-label="Tutup">
+                <X size={16} />
+              </button>
+            </div>
+            {blockedUsers.length === 0 ? (
+              <p className="confirm-copy" style={{ textAlign: 'center', margin: '12px 0' }}>
+                Tidak ada pengguna yang diblokir.
+              </p>
+            ) : (
+              <div className="file-manager-list" style={{ maxHeight: 280 }}>
+                {blockedUsers.map(item => (
+                  <div key={item.key} className="file-manager-row">
+                    <div className="file-manager-row-info">
+                      <b>{item.name}</b>
+                      <small className="tabular">Diblokir {formatDate(item.blockedAt)}</small>
+                    </div>
+                    <button className="btn-sm secondary" style={{ flex: 'none' }} onClick={() => unblockPeer(item.key)}>
+                      Buka Blokir
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

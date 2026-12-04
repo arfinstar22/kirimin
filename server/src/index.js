@@ -75,11 +75,19 @@ export async function verifyClerkToken(token, issuer) {
   return { userId: payload.sub, name: displayName }
 }
 
+const MAX_PUBLIC_ROOM_USERS = 100
+
 export function resolveRoomObjectName(rawRoom) {
-  if (!rawRoom || rawRoom === 'public') return 'public'
+  if (!rawRoom || rawRoom === 'public' || rawRoom === 'public:1') return 'public'
   const clean = String(rawRoom).trim()
+  const shardMatch = clean.match(/^public:([1-9]|1[0-9]|20)$/)
+  if (shardMatch) return `public:${shardMatch[1]}`
   if (!/^[a-zA-Z0-9_-]{3,48}$/.test(clean)) return null
   return `room:${clean}`
+}
+
+export function isPublicRoomObject(roomName) {
+  return roomName === 'public' || String(roomName || '').startsWith('public:')
 }
 
 async function authenticateRequest(request, env, queryToken = null) {
@@ -410,7 +418,7 @@ export default {
         return json({ error: 'Unauthorized' }, 401)
       }
 
-      if (roomName !== 'public' && env.DB && authUser?.userId) {
+      if (!isPublicRoomObject(roomName) && env.DB && authUser?.userId) {
         const rawRoomId = url.searchParams.get('room')
         const membership = await env.DB.prepare(
           'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
@@ -483,20 +491,21 @@ export class SignalingRoom {
       return json({ ok: true, deleted: true })
     }
 
-    // WebSocket Handshake
-    const upgrade = request.headers.get('upgrade');
-    console.log(`[DO-WS] Request received. Upgrade: ${upgrade}`);
-    
+    const upgrade = request.headers.get('upgrade')
     if (upgrade?.toLowerCase() !== 'websocket') {
       return new Response('WebSocket upgrade required', { status: 426 })
+    }
+
+    const reqRoom = resolveRoomObjectName(url.searchParams.get('room'))
+    if (isPublicRoomObject(reqRoom) && this.sockets.size >= MAX_PUBLIC_ROOM_USERS) {
+      return json({ error: 'Ruang publik sedang penuh (maks. 100 pengguna).' }, 429)
     }
 
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
-    
+
     server.accept()
-    console.log('[DO-WS] Server accepted');
 
     const verifiedUserId = request.headers.get('x-verified-user-id')
     const verifiedUserName = request.headers.get('x-verified-user-name')
@@ -505,6 +514,7 @@ export class SignalingRoom {
       id: crypto.randomUUID(),
       name: null,
       clientId: null,
+      visible: true,
       verifiedUserId: verifiedUserId || null,
       verifiedUserName: verifiedUserName || null
     }
@@ -549,7 +559,14 @@ export class SignalingRoom {
     }
 
     if (message.type === 'register') {
-      this.register(user, message.name, message.clientId)
+      this.register(user, message.name, message.clientId, message.visible)
+      return
+    }
+
+    if (message.type === 'set-visibility') {
+      if (!user.name) return
+      user.visible = message.visible !== false
+      this.broadcastUsers()
       return
     }
 
@@ -603,7 +620,7 @@ export class SignalingRoom {
     this.sendError(user, 'Unknown message type')
   }
 
-  register(user, name, clientId = null) {
+  register(user, name, clientId = null, visible = true) {
     if (typeof name !== 'string') {
       this.sendError(user, 'Username is required')
       return
@@ -622,12 +639,13 @@ export class SignalingRoom {
     if (user.name) this.users.delete(user.id)
     user.name = cleanName
     user.clientId = user.verifiedUserId || cleanClientId || null
+    user.visible = visible !== false
     this.users.set(user.id, user)
     this.send(user, {
       type: 'registered',
       id: user.id,
       clientId: user.clientId,
-      capabilities: ['chat-id', 'chat-delete', 'ping']
+      capabilities: ['chat-id', 'chat-delete', 'ping', 'visibility']
     })
     this.broadcastUsers()
   }
@@ -695,9 +713,11 @@ export class SignalingRoom {
   }
 
   broadcastUsers() {
-    const users = [...this.users.values()].map(({ id, name, clientId }) => (
-      clientId ? { id, name, clientId } : { id, name }
-    ))
+    const users = [...this.users.values()]
+      .filter(u => u.visible !== false)
+      .map(({ id, name, clientId }) => (
+        clientId ? { id, name, clientId } : { id, name }
+      ))
     for (const user of this.users.values()) this.send(user, { type: 'users', users })
   }
 
