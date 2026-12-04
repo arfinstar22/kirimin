@@ -18,7 +18,7 @@
 - Pengguna masuk menggunakan **Clerk** (`@clerk/react`, Google OAuth / Email OTP).
 - Setiap permintaan ke `/turn`, `/rooms*`, dan `/ws` diverifikasi menggunakan **Clerk JWT (RS256/JWKS)** di Worker (`CLERK_ISSUER`), dengan `userId` (`sub`) diikat sebagai identitas kanonik (`clientId`) agar tidak dapat dipalsukan dari client.
 - Tersedia dua mode ruang yang terisolasi per Durable Object `SignalingRoom`:
-  - **Lobby Publik (`public`, `public:2`, `public:3`, maks. 100 pengguna/kanal)**: pengguna dapat beralih kanal, menyalakan/mematikan visibilitas diri (`set-visibility`), menyetujui/menolak permintaan chat atau berkas dari orang asing, serta memblokir pengguna.
+  - **Lobby Publik (`public`, otomatis membuka `public:2..20` setiap kelipatan 100 pengguna aktif)**: saat pengguna online masih di bawah 100, UI hanya menampilkan `Ruang Publik`; ketika mencapai 100, 200, dst., kanal tambahan (`Publik #2`, `Publik #3`, dst.) otomatis muncul dan pengguna berlebih diarahkan otomatis. Dilengkapi kontrol visibilitas diri (`set-visibility`), persetujuan/tolak chat atau berkas dari orang asing, serta pemblokiran pengguna.
   - **Ruang Privat Permanen (`room:<id>`)**: disimpan permanen di Cloudflare D1 (`kirimin-db`) dengan kode undangan (`?room=<inviteCode>`). Pembuat ruang otomatis menjadi `admin` (dapat menghapus ruang), sedangkan peserta undangan menjadi `member` (dapat keluar dari ruang). Worker memverifikasi keanggotaan D1 sebelum mengizinkan upgrade WebSocket.
 - Koneksi WebSocket mendukung keepalive `ping`/`pong` (interval 25 detik, timeout 10 detik), auto-reconnect dengan exponential backoff (1s - 30s), `rename`, `room_deleted`, dan `force_logout` lewat `/reset`.
 

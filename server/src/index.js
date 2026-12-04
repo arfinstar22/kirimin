@@ -76,6 +76,7 @@ export async function verifyClerkToken(token, issuer) {
 }
 
 const MAX_PUBLIC_ROOM_USERS = 100
+const MAX_PUBLIC_SHARDS = 20
 
 export function resolveRoomObjectName(rawRoom) {
   if (!rawRoom || rawRoom === 'public' || rawRoom === 'public:1') return 'public'
@@ -88,6 +89,47 @@ export function resolveRoomObjectName(rawRoom) {
 
 export function isPublicRoomObject(roomName) {
   return roomName === 'public' || String(roomName || '').startsWith('public:')
+}
+
+export function publicShardId(index) {
+  return index <= 1 ? 'public' : `public:${index}`
+}
+
+export function computePublicRoomsSummary(countsByRoom = {}) {
+  const getCount = (id) => {
+    const val = countsByRoom instanceof Map ? countsByRoom.get(id) : countsByRoom[id]
+    return Math.max(0, Number(val) || 0)
+  }
+
+  let totalUsers = 0
+  let highestNonEmpty = 1
+  for (let i = 1; i <= MAX_PUBLIC_SHARDS; i += 1) {
+    const count = getCount(publicShardId(i))
+    totalUsers += count
+    if (count > 0) highestNonEmpty = i
+  }
+
+  const byLoad = Math.floor(totalUsers / MAX_PUBLIC_ROOM_USERS) + 1
+  const visibleCount = Math.min(MAX_PUBLIC_SHARDS, Math.max(1, byLoad, highestNonEmpty))
+  const rooms = []
+  for (let i = 1; i <= visibleCount; i += 1) {
+    const id = publicShardId(i)
+    rooms.push({ id, index: i, count: getCount(id) })
+  }
+  return { rooms, totalUsers }
+}
+
+export function pickAvailablePublicRoom(countsByRoom = {}) {
+  const getCount = (id) => {
+    const val = countsByRoom instanceof Map ? countsByRoom.get(id) : countsByRoom[id]
+    return Math.max(0, Number(val) || 0)
+  }
+
+  for (let i = 1; i <= MAX_PUBLIC_SHARDS; i += 1) {
+    const id = publicShardId(i)
+    if (getCount(id) < MAX_PUBLIC_ROOM_USERS) return id
+  }
+  return null
 }
 
 async function authenticateRequest(request, env, queryToken = null) {
@@ -396,6 +438,18 @@ export default {
       return env.SIGNALING.get(id).fetch(request)
     }
 
+    if (url.pathname === '/public-rooms' && request.method === 'GET') {
+      try {
+        await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      const pubId = env.SIGNALING.idFromName('public')
+      const pubRes = await env.SIGNALING.get(pubId).fetch(new Request('https://internal/public-rooms'))
+      const data = await pubRes.json().catch(() => ({ rooms: [{ id: 'public', index: 1, count: 0 }], totalUsers: 0 }))
+      return json(data, 200, corsHeaders)
+    }
+
     if (url.pathname === '/ws') {
       if (request.method !== 'GET') {
         return json({ error: 'Method not allowed' }, 405)
@@ -434,12 +488,39 @@ export default {
         }
       }
 
-      const headers = new Headers(request.headers)
-      if (authUser?.userId) headers.set('x-verified-user-id', authUser.userId)
-      if (authUser?.name) headers.set('x-verified-user-name', authUser.name)
+      let targetRoom = roomName
+      const baseHeaders = new Headers(request.headers)
+      if (authUser?.userId) baseHeaders.set('x-verified-user-id', authUser.userId)
+      if (authUser?.name) baseHeaders.set('x-verified-user-name', authUser.name)
+      baseHeaders.set('x-room-name', targetRoom)
 
-      const id = env.SIGNALING.idFromName(roomName)
-      return env.SIGNALING.get(id).fetch(new Request(request, { headers }))
+      let doRes = await env.SIGNALING.get(env.SIGNALING.idFromName(targetRoom)).fetch(
+        new Request(request.url, { method: request.method, headers: baseHeaders })
+      )
+
+      if (doRes.status === 429 && isPublicRoomObject(targetRoom)) {
+        const pubRes = await env.SIGNALING.get(env.SIGNALING.idFromName('public')).fetch(
+          new Request('https://internal/public-rooms')
+        )
+        const pubData = await pubRes.json().catch(() => null)
+        const counts = Object.fromEntries((pubData?.rooms || []).map(r => [r.id, r.count]))
+        counts[targetRoom] = MAX_PUBLIC_ROOM_USERS
+
+        for (let attempt = 0; attempt < MAX_PUBLIC_SHARDS; attempt += 1) {
+          const fallbackRoom = pickAvailablePublicRoom(counts)
+          if (!fallbackRoom || fallbackRoom === targetRoom) break
+          targetRoom = fallbackRoom
+          const retryHeaders = new Headers(baseHeaders)
+          retryHeaders.set('x-room-name', targetRoom)
+          doRes = await env.SIGNALING.get(env.SIGNALING.idFromName(targetRoom)).fetch(
+            new Request(request.url, { method: request.method, headers: retryHeaders })
+          )
+          if (doRes.status !== 429) break
+          counts[targetRoom] = MAX_PUBLIC_ROOM_USERS
+        }
+      }
+
+      return doRes
     }
 
     return json({ error: 'Not found' }, 404)
@@ -450,8 +531,62 @@ export class SignalingRoom {
   constructor(state, env) {
     this.state = state
     this.env = env
+    this.roomName = null
     this.users = new Map()
     this.sockets = new Map()
+    this.publicShardCounts = new Map()
+    this.cachedPublicRooms = null
+  }
+
+  getPublicRoomsSummary() {
+    if (this.roomName === 'public') {
+      const counts = new Map(this.publicShardCounts)
+      counts.set('public', this.users.size)
+      return computePublicRoomsSummary(counts)
+    }
+    if (Array.isArray(this.cachedPublicRooms)) {
+      let totalUsers = 0
+      const rooms = this.cachedPublicRooms.map((item) => {
+        const count = item.id === this.roomName ? this.users.size : item.count
+        totalUsers += count
+        return { ...item, count }
+      })
+      return { rooms, totalUsers }
+    }
+    return null
+  }
+
+  broadcastPublicRooms(summary = this.getPublicRoomsSummary()) {
+    if (!summary?.rooms) return
+    const payload = { type: 'public-rooms', rooms: summary.rooms, totalUsers: summary.totalUsers }
+    for (const user of this.users.values()) this.send(user, payload)
+  }
+
+  async reportShardCount() {
+    if (!isPublicRoomObject(this.roomName) || this.roomName === 'public' || !this.env?.SIGNALING) return
+    try {
+      const pubId = this.env.SIGNALING.idFromName('public')
+      const res = await this.env.SIGNALING.get(pubId).fetch(new Request('https://internal/internal/shard-count', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ room: this.roomName, count: this.users.size })
+      }))
+      const data = await res.json().catch(() => null)
+      if (Array.isArray(data?.rooms)) {
+        this.cachedPublicRooms = data.rooms
+        this.broadcastPublicRooms({ rooms: data.rooms, totalUsers: data.totalUsers ?? 0 })
+      }
+    } catch {
+      // Ignore transient DO-to-DO reporting error; next join/leave retries.
+    }
+  }
+
+  scheduleShardReport() {
+    if (!isPublicRoomObject(this.roomName) || this.roomName === 'public' || !this.env?.SIGNALING) return
+    const task = this.reportShardCount()
+    if (this.state && typeof this.state.waitUntil === 'function') {
+      this.state.waitUntil(task)
+    }
   }
 
   closeAllSockets(payload, closeCode, closeReason) {
@@ -475,6 +610,34 @@ export class SignalingRoom {
   async fetch(request) {
     const url = new URL(request.url)
 
+    const headerRoom = resolveRoomObjectName(request.headers.get('x-room-name'))
+    const queryRoom = url.searchParams.has('room') ? resolveRoomObjectName(url.searchParams.get('room')) : null
+    if (headerRoom || queryRoom) {
+      this.roomName = headerRoom || queryRoom
+    }
+
+    if (url.pathname === '/public-rooms') {
+      if (!this.roomName) this.roomName = 'public'
+      return json(this.getPublicRoomsSummary() || computePublicRoomsSummary({ public: this.users.size }))
+    }
+
+    if (url.pathname === '/internal/shard-count') {
+      if (request.method !== 'POST') {
+        return json({ error: 'Method not allowed' }, 405)
+      }
+      if (!this.roomName) this.roomName = 'public'
+      const body = await request.json().catch(() => null)
+      const shard = resolveRoomObjectName(body?.room)
+      if (shard && shard !== 'public' && isPublicRoomObject(shard)) {
+        const count = Math.max(0, Number(body?.count) || 0)
+        if (count > 0) this.publicShardCounts.set(shard, count)
+        else this.publicShardCounts.delete(shard)
+      }
+      const summary = this.getPublicRoomsSummary()
+      this.broadcastPublicRooms(summary)
+      return json({ ok: true, ...summary })
+    }
+
     if (url.pathname === '/reset') {
       if (request.method !== 'POST') {
         return json({ error: 'Method not allowed' }, 405)
@@ -496,7 +659,8 @@ export class SignalingRoom {
       return new Response('WebSocket upgrade required', { status: 426 })
     }
 
-    const reqRoom = resolveRoomObjectName(url.searchParams.get('room'))
+    const reqRoom = this.roomName || resolveRoomObjectName(url.searchParams.get('room'))
+    if (reqRoom && !this.roomName) this.roomName = reqRoom
     if (isPublicRoomObject(reqRoom) && this.sockets.size >= MAX_PUBLIC_ROOM_USERS) {
       return json({ error: 'Ruang publik sedang penuh (maks. 100 pengguna).' }, 429)
     }
@@ -641,13 +805,17 @@ export class SignalingRoom {
     user.clientId = user.verifiedUserId || cleanClientId || null
     user.visible = visible !== false
     this.users.set(user.id, user)
+    const summary = isPublicRoomObject(this.roomName) ? this.getPublicRoomsSummary() : null
     this.send(user, {
       type: 'registered',
       id: user.id,
+      ...(this.roomName ? { room: this.roomName } : {}),
       clientId: user.clientId,
-      capabilities: ['chat-id', 'chat-delete', 'ping', 'visibility']
+      capabilities: ['chat-id', 'chat-delete', 'ping', 'visibility'],
+      ...(summary?.rooms ? { publicRooms: summary.rooms } : {})
     })
-    this.broadcastUsers()
+    this.broadcastUsers(summary)
+    this.scheduleShardReport()
   }
 
   forwardSignal(user, message) {
@@ -712,13 +880,14 @@ export class SignalingRoom {
     this.send(target, forward)
   }
 
-  broadcastUsers() {
+  broadcastUsers(summary = isPublicRoomObject(this.roomName) ? this.getPublicRoomsSummary() : null) {
     const users = [...this.users.values()]
       .filter(u => u.visible !== false)
       .map(({ id, name, clientId }) => (
         clientId ? { id, name, clientId } : { id, name }
       ))
-    for (const user of this.users.values()) this.send(user, { type: 'users', users })
+    const payload = summary?.rooms ? { type: 'users', users, publicRooms: summary.rooms } : { type: 'users', users }
+    for (const user of this.users.values()) this.send(user, payload)
   }
 
   disconnect(user) {
@@ -727,6 +896,7 @@ export class SignalingRoom {
     if (user.name) {
       this.users.delete(user.id)
       this.broadcastUsers()
+      this.scheduleShardReport()
     }
   }
 

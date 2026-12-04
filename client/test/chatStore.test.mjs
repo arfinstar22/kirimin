@@ -13,7 +13,14 @@ import {
   resolvePeerKey,
   saveConversations
 } from '../src/storage/chatStore.js'
-import { SignalingRoom, isPublicRoomObject, resolveRoomObjectName, verifyClerkToken } from '../../server/src/index.js'
+import {
+  SignalingRoom,
+  computePublicRoomsSummary,
+  isPublicRoomObject,
+  pickAvailablePublicRoom,
+  resolveRoomObjectName,
+  verifyClerkToken
+} from '../../server/src/index.js'
 
 function createMemoryStorage() {
   const map = new Map()
@@ -234,4 +241,31 @@ test('SignalingRoom set-visibility hides and restores user in users broadcast', 
 test('verifyClerkToken rejects missing or malformed tokens', async () => {
   await assert.rejects(verifyClerkToken('', 'https://example.clerk.accounts.dev'), /Missing token/)
   await assert.rejects(verifyClerkToken('abc.def', 'https://example.clerk.accounts.dev'), /Malformed JWT/)
+})
+
+test('computePublicRoomsSummary scales public shards dynamically by active user load', () => {
+  assert.deepEqual(computePublicRoomsSummary({ public: 0 }).rooms.map(r => r.id), ['public'])
+  assert.deepEqual(computePublicRoomsSummary({ public: 99 }).rooms.map(r => r.id), ['public'])
+  assert.deepEqual(computePublicRoomsSummary({ public: 100 }).rooms.map(r => r.id), ['public', 'public:2'])
+  assert.deepEqual(
+    computePublicRoomsSummary({ public: 100, 'public:2': 45 }).rooms.map(r => r.id),
+    ['public', 'public:2']
+  )
+  assert.deepEqual(
+    computePublicRoomsSummary({ public: 100, 'public:2': 100 }).rooms.map(r => r.id),
+    ['public', 'public:2', 'public:3']
+  )
+  assert.deepEqual(
+    computePublicRoomsSummary({ public: 100, 'public:2': 100, 'public:3': 100 }).rooms.map(r => r.id),
+    ['public', 'public:2', 'public:3', 'public:4']
+  )
+  // Keep higher shard visible if users are still connected there even when total drops < 100.
+  assert.deepEqual(
+    computePublicRoomsSummary({ public: 20, 'public:3': 4 }).rooms.map(r => r.id),
+    ['public', 'public:2', 'public:3']
+  )
+
+  assert.equal(pickAvailablePublicRoom({ public: 99 }), 'public')
+  assert.equal(pickAvailablePublicRoom({ public: 100 }), 'public:2')
+  assert.equal(pickAvailablePublicRoom({ public: 100, 'public:2': 100 }), 'public:3')
 })

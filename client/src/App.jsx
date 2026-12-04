@@ -295,6 +295,7 @@ export default function App() {
     return saved || 'public'
   })
   const [rooms, setRooms] = useState([])
+  const [publicRooms, setPublicRooms] = useState([{ id: 'public', index: 1, count: 0 }])
   const [roomMembers, setRoomMembers] = useState([])
   const [showRoomModal, setShowRoomModal] = useState(false)
   const [roomModalTab, setRoomModalTab] = useState('create')
@@ -1037,6 +1038,15 @@ export default function App() {
           socketIdRef.current = message.id
           setSocketId(message.id)
           serverCapabilitiesRef.current = Array.isArray(message.capabilities) ? message.capabilities : []
+          if (Array.isArray(message.publicRooms) && message.publicRooms.length > 0) {
+            setPublicRooms(message.publicRooms)
+          }
+          if (message.room && isPublicRoom(message.room) && message.room !== roomId) {
+            const targetIdx = message.room === 'public' ? 1 : Number(message.room.split(':')[1] || 1)
+            setRoomId(message.room)
+            setNotify({ type: 'info', message: `Ruang penuh, otomatis masuk ke Publik #${targetIdx}.` })
+            return
+          }
           clearHeartbeat()
           if (serverCapabilitiesRef.current.includes('ping')) {
             heartbeatTimer = setInterval(() => {
@@ -1052,9 +1062,16 @@ export default function App() {
               } catch { /* ignore */ }
             }, HEARTBEAT_INTERVAL)
           }
+        } else if (message.type === 'public-rooms') {
+          if (Array.isArray(message.rooms) && message.rooms.length > 0) {
+            setPublicRooms(message.rooms)
+          }
         } else if (message.type === 'users') {
           const online = message.users || []
           usersRef.current = online
+          if (Array.isArray(message.publicRooms) && message.publicRooms.length > 0) {
+            setPublicRooms(message.publicRooms)
+          }
           const peers = online.filter(user => user.id !== socketIdRef.current)
           setUsers(peers)
           setConversations(prev => {
@@ -1258,8 +1275,19 @@ export default function App() {
   }, [roomId, stopTyping])
 
   const activeRoom = useMemo(() => (
-    roomId === 'public' ? null : rooms.find(r => r.id === roomId) || null
+    isPublicRoom(roomId) ? null : rooms.find(r => r.id === roomId) || null
   ), [rooms, roomId])
+
+  const visiblePublicRooms = useMemo(() => {
+    const base = Array.isArray(publicRooms) && publicRooms.length > 0
+      ? publicRooms
+      : [{ id: 'public', index: 1, count: 0 }]
+    if (isPublicRoom(roomId) && !base.some(r => r.id === roomId)) {
+      const idx = roomId === 'public' ? 1 : Number(roomId.split(':')[1] || 1)
+      return [...base, { id: roomId, index: idx, count: users.length + 1 }].sort((a, b) => a.index - b.index)
+    }
+    return base
+  }, [publicRooms, roomId, users.length])
 
   const handleRoomModalSubmit = async (e) => {
     e.preventDefault()
@@ -1310,7 +1338,7 @@ export default function App() {
   }
 
   const handleCopyInviteLink = async () => {
-    if (roomId === 'public' || !activeRoom?.inviteCode) return
+    if (isPublicRoom(roomId) || !activeRoom?.inviteCode) return
     const inviteUrl = new URL(window.location.href)
     inviteUrl.searchParams.set('room', activeRoom.inviteCode)
     try {
@@ -2035,16 +2063,28 @@ export default function App() {
 
               {isPublicRoom(roomId) ? (
                 <div className="public-privacy-bar">
-                  <select
-                    className="room-select"
-                    value={roomId}
-                    onChange={(e) => switchRoom(e.target.value)}
-                    aria-label="Pilih kanal ruang publik"
-                  >
-                    <option value="public">Publik #1 (Utama)</option>
-                    <option value="public:2">Publik #2</option>
-                    <option value="public:3">Publik #3</option>
-                  </select>
+                  {visiblePublicRooms.length <= 1 ? (
+                    <div
+                      className="room-static-label"
+                      title="Ruang Publik utama (kanal tambahan otomatis terbuka setiap 100 pengguna aktif)"
+                    >
+                      <Globe size={14} weight="bold" />
+                      <span>Ruang Publik</span>
+                    </div>
+                  ) : (
+                    <select
+                      className="room-select"
+                      value={roomId}
+                      onChange={(e) => switchRoom(e.target.value)}
+                      aria-label="Pilih kanal ruang publik"
+                    >
+                      {visiblePublicRooms.map(r => (
+                        <option key={r.id} value={r.id}>
+                          {r.index === 1 ? 'Publik #1 (Utama)' : `Publik #${r.index}`}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     className={`public-vis-btn ${publicVisible ? 'visible' : 'hidden'}`}

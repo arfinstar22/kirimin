@@ -12,7 +12,7 @@ Aplikasi berbagi berkas dan pesan langsung antar perangkat (P2P) berbasis web da
   - `Relay Server`: Fallback otomatis lewat WebSocket jika WebRTC tidak tersedia atau gagal terhubung.
 - **Autentikasi Clerk & Verifikasi JWT**: Login via Google / Email dengan verifikasi token RS256 (JWKS) di Cloudflare Worker.
 - **Mode Ruang Publik & Privat Permanen**:
-  - **Lobby Publik (`Publik #1` - `#3`)**: dilengkapi saklar visibilitas (`Tampil`/`Sembunyi`), persetujuan pesan/berkas dari orang asing (`Terima`/`Tolak`/`Blokir`), daftar pengguna diblokir, dan batas 100 pengguna per kanal.
+  - **Lobby Publik Dinamis (`Ruang Publik` & sharding otomatis per 100 pengguna)**: saat < 100 pengguna aktif hanya tampil sebagai `Ruang Publik`, lalu otomatis membuka `Publik #2`, `Publik #3`, dst. setiap kelipatan 100 pengguna (maks. 20 kanal) lengkap dengan saklar visibilitas (`Tampil`/`Sembunyi`), persetujuan pesan/berkas dari orang asing (`Terima`/`Tolak`/`Blokir`), dan daftar pengguna diblokir.
   - **Ruang Privat Permanen**: tersimpan di Cloudflare D1 (`kirimin-db`) lengkap dengan link undangan (`?room=<kode>`), peran `admin` (hapus ruang) dan `member` (keluar ruang).
 - **Konfirmasi Penyimpanan End-to-End**: Pengirim menunggu tanda terima (`file-ack` / `file-complete`) setelah berkas benar-benar tersimpan di IndexedDB penerima (`kirimin-db`).
 - **Chat Real-Time & Riwayat Lokal Persisten**: Pesan teks saat kedua pihak online dengan riwayat tersimpan lokal di browser (`localStorage`), hapus 1 pesan (`Hapus untuk Semua` dengan tombstone ala WhatsApp / `Hapus untuk Saya`), dan hapus semua pesan.
