@@ -7,6 +7,10 @@
 
   "compatibility_date": "2026-08-30",
 
+  "vars": {
+    "CLERK_ISSUER": "https://eternal-baboon-2458.clerk.accounts.dev"
+  },
+
   "durable_objects": {
     "bindings": [
       {

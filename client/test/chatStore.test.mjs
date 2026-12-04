@@ -13,7 +13,7 @@ import {
   resolvePeerKey,
   saveConversations
 } from '../src/storage/chatStore.js'
-import { SignalingRoom } from '../../server/src/index.js'
+import { SignalingRoom, resolveRoomObjectName, verifyClerkToken } from '../../server/src/index.js'
 
 function createMemoryStorage() {
   const map = new Map()
@@ -197,4 +197,17 @@ test('SignalingRoom handles clientId, ping/pong, chat id, and chat-delete forwar
   assert.equal(forwardedDelete.from, 'sock-A')
   assert.equal(forwardedDelete.fromClientId, 'cid-A')
   assert.equal(forwardedDelete.messageId, 'msg-123')
+})
+
+test('resolveRoomObjectName isolates public and valid private room codes', () => {
+  assert.equal(resolveRoomObjectName(null), 'public')
+  assert.equal(resolveRoomObjectName('public'), 'public')
+  assert.equal(resolveRoomObjectName('tim-desain_1'), 'room:tim-desain_1')
+  assert.equal(resolveRoomObjectName('ab'), null)
+  assert.equal(resolveRoomObjectName('bad/room?x'), null)
+})
+
+test('verifyClerkToken rejects missing or malformed tokens', async () => {
+  await assert.rejects(verifyClerkToken('', 'https://example.clerk.accounts.dev'), /Missing token/)
+  await assert.rejects(verifyClerkToken('abc.def', 'https://example.clerk.accounts.dev'), /Malformed JWT/)
 })

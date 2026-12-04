@@ -1,9 +1,95 @@
 const PIN = '0808'
+const JWKS_CACHE_TTL_MS = 5 * 60 * 1000
+const jwksCache = new Map()
 
 const json = (body, status = 200, extraHeaders = {}) => new Response(JSON.stringify(body), {
   status,
   headers: { 'content-type': 'application/json; charset=UTF-8', ...extraHeaders }
 })
+
+function base64UrlToUint8Array(str) {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(str.length / 4) * 4, '=')
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
+function decodeJwtJson(part) {
+  return JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(part)))
+}
+
+async function getJwks(issuer, forceRefresh = false) {
+  const normalizedIssuer = issuer.replace(/\/+$/, '')
+  const cached = jwksCache.get(normalizedIssuer)
+  if (!forceRefresh && cached && (Date.now() - cached.fetchedAt) < JWKS_CACHE_TTL_MS) {
+    return cached.keys
+  }
+  const res = await fetch(`${normalizedIssuer}/.well-known/jwks.json`)
+  if (!res.ok) throw new Error('Failed to fetch JWKS')
+  const data = await res.json()
+  const keys = Array.isArray(data?.keys) ? data.keys : []
+  jwksCache.set(normalizedIssuer, { keys, fetchedAt: Date.now() })
+  return keys
+}
+
+export async function verifyClerkToken(token, issuer) {
+  if (!token || typeof token !== 'string') throw new Error('Missing token')
+  const parts = token.split('.')
+  if (parts.length !== 3) throw new Error('Malformed JWT')
+
+  const header = decodeJwtJson(parts[0])
+  const payload = decodeJwtJson(parts[1])
+  if (header?.alg !== 'RS256' || !header?.kid) throw new Error('Unsupported JWT algorithm')
+
+  const normalizedIssuer = issuer.replace(/\/+$/, '')
+  const tokenIssuer = typeof payload?.iss === 'string' ? payload.iss.replace(/\/+$/, '') : ''
+  if (!tokenIssuer || tokenIssuer !== normalizedIssuer) throw new Error('Invalid token issuer')
+
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (typeof payload.exp !== 'number' || nowSec >= payload.exp) throw new Error('Token expired')
+  if (typeof payload.nbf === 'number' && nowSec + 30 < payload.nbf) throw new Error('Token not yet valid')
+  if (typeof payload.sub !== 'string' || !payload.sub) throw new Error('Missing subject')
+
+  let keys = await getJwks(normalizedIssuer)
+  let jwk = keys.find(k => k.kid === header.kid)
+  if (!jwk) {
+    keys = await getJwks(normalizedIssuer, true)
+    jwk = keys.find(k => k.kid === header.kid)
+  }
+  if (!jwk) throw new Error('Signing key not found')
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify']
+  )
+  const signedBytes = new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+  const sigBytes = base64UrlToUint8Array(parts[2])
+  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedBytes)
+  if (!valid) throw new Error('Invalid token signature')
+
+  const displayName = payload.name || payload.username || (typeof payload.email === 'string' ? payload.email.split('@')[0] : null)
+  return { userId: payload.sub, name: displayName }
+}
+
+export function resolveRoomObjectName(rawRoom) {
+  if (!rawRoom || rawRoom === 'public') return 'public'
+  const clean = String(rawRoom).trim()
+  if (!/^[a-zA-Z0-9_-]{3,48}$/.test(clean)) return null
+  return `room:${clean}`
+}
+
+async function authenticateRequest(request, env, queryToken = null) {
+  const issuer = env?.CLERK_ISSUER
+  if (!issuer) return null
+  const authHeader = request.headers.get('Authorization') || ''
+  const bearer = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : null
+  const token = bearer || queryToken
+  return verifyClerkToken(token, issuer)
+}
 
 export default {
   async fetch(request, env) {
@@ -12,7 +98,7 @@ export default {
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type'
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
     }
 
     if (request.method === 'OPTIONS') {
@@ -26,7 +112,8 @@ export default {
     if (request.method === 'POST' && url.pathname === '/login') {
       try {
         const body = await request.json()
-        if (body.pin === PIN) {
+        const expectedPin = env.APP_PIN || PIN
+        if (body.pin === expectedPin) {
           return json({ ok: true }, 200, corsHeaders)
         } else {
           return json({ ok: false, error: 'Invalid PIN' }, 401, corsHeaders)
@@ -39,6 +126,12 @@ export default {
     if (url.pathname === '/turn') {
       if (request.method !== 'GET' && request.method !== 'POST') {
         return json({ error: 'Method not allowed' }, 405, corsHeaders)
+      }
+
+      try {
+        await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
       }
 
       try {
@@ -90,7 +183,8 @@ export default {
       if (request.method !== 'POST') {
         return json({ error: 'Method not allowed' }, 405)
       }
-      const id = env.SIGNALING.idFromName('default')
+      const roomName = resolveRoomObjectName(url.searchParams.get('room')) || 'public'
+      const id = env.SIGNALING.idFromName(roomName)
       return env.SIGNALING.get(id).fetch(request)
     }
 
@@ -99,15 +193,29 @@ export default {
         return json({ error: 'Method not allowed' }, 405)
       }
 
-      // Check for WebSocket upgrade
-      const upgrade = request.headers.get('upgrade');
+      const upgrade = request.headers.get('upgrade')
       if (upgrade?.toLowerCase() !== 'websocket') {
         return json({ error: 'WebSocket upgrade required' }, 426)
       }
 
-      console.log('[WS] Request received, forwarding to DO');
-      const id = env.SIGNALING.idFromName('default')
-      return env.SIGNALING.get(id).fetch(request)
+      const roomName = resolveRoomObjectName(url.searchParams.get('room'))
+      if (!roomName) {
+        return json({ error: 'Invalid room code' }, 400)
+      }
+
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env, url.searchParams.get('token'))
+      } catch {
+        return json({ error: 'Unauthorized' }, 401)
+      }
+
+      const headers = new Headers(request.headers)
+      if (authUser?.userId) headers.set('x-verified-user-id', authUser.userId)
+      if (authUser?.name) headers.set('x-verified-user-name', authUser.name)
+
+      const id = env.SIGNALING.idFromName(roomName)
+      return env.SIGNALING.get(id).fetch(new Request(request, { headers }))
     }
 
     return json({ error: 'Not found' }, 404)
@@ -162,7 +270,16 @@ export class SignalingRoom {
     server.accept()
     console.log('[DO-WS] Server accepted');
 
-    const user = { socket: server, id: crypto.randomUUID(), name: null, clientId: null }
+    const verifiedUserId = request.headers.get('x-verified-user-id')
+    const verifiedUserName = request.headers.get('x-verified-user-name')
+    const user = {
+      socket: server,
+      id: crypto.randomUUID(),
+      name: null,
+      clientId: null,
+      verifiedUserId: verifiedUserId || null,
+      verifiedUserName: verifiedUserName || null
+    }
     this.sockets.set(server, user)
     console.log('[DO-WS] Socket registered');
 
@@ -276,7 +393,7 @@ export class SignalingRoom {
 
     if (user.name) this.users.delete(user.id)
     user.name = cleanName
-    user.clientId = cleanClientId || null
+    user.clientId = user.verifiedUserId || cleanClientId || null
     this.users.set(user.id, user)
     this.send(user, {
       type: 'registered',
