@@ -1,0 +1,200 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  appendMessageToConversations,
+  clearAllConversationMessages,
+  clearConversationMessages,
+  loadConversations,
+  markConversationRead,
+  markMessageDeletedInConversations,
+  migrateConversationOwner,
+  reconcileConversationsWithOnlineUsers,
+  removeMessageInConversations,
+  resolvePeerKey,
+  saveConversations
+} from '../src/storage/chatStore.js'
+import { SignalingRoom } from '../../server/src/index.js'
+
+function createMemoryStorage() {
+  const map = new Map()
+  return {
+    getItem: key => (map.has(key) ? map.get(key) : null),
+    setItem: (key, val) => map.set(key, String(val)),
+    removeItem: key => map.delete(key)
+  }
+}
+
+test('chat conversations persist across reload and survive peer socket reconnects', () => {
+  const storage = createMemoryStorage()
+  let state = {}
+
+  const peerSession1 = { id: 'sock-1', clientId: 'cid-budi', name: 'Budi' }
+  state = appendMessageToConversations(state, peerSession1, {
+    id: 'm1',
+    type: 'text',
+    direction: 'sent',
+    text: 'Halo Budi',
+    timestamp: 1000
+  }).conversations
+
+  state = appendMessageToConversations(state, peerSession1, {
+    id: 'm2',
+    type: 'text',
+    direction: 'received',
+    text: 'Halo juga',
+    timestamp: 2000
+  }, { incrementUnread: true }).conversations
+
+  assert.equal(saveConversations('Darfin', state, storage), true)
+
+  const reloaded = loadConversations('Darfin', storage)
+  const peerSession2 = { id: 'sock-999', clientId: 'cid-budi', name: 'Budi HP' }
+  const { conversations: synced } = reconcileConversationsWithOnlineUsers(reloaded, [peerSession2])
+  const peerKey = resolvePeerKey(synced, peerSession2)
+
+  assert.equal(peerKey, 'cid:cid-budi')
+  assert.equal(synced[peerKey].messages.length, 2)
+  assert.equal(synced[peerKey].unreadCount, 1)
+  assert.equal(synced[peerKey].peerName, 'Budi HP')
+  assert.equal(synced[peerKey].lastSocketId, 'sock-999')
+
+  const afterRead = markConversationRead(synced, peerKey)
+  assert.equal(afterRead[peerKey].unreadCount, 0)
+})
+
+test('legacy name-keyed conversation upgrades cleanly when clientId arrives and keeps distinct clientIds isolated', () => {
+  let state = {}
+  const legacyPeer = { id: 'sock-1', name: 'Budi' }
+  state = appendMessageToConversations(state, legacyPeer, {
+    id: 'm1',
+    type: 'text',
+    direction: 'sent',
+    text: 'Pesan lama',
+    timestamp: 1000
+  }).conversations
+
+  assert.ok(state['name:budi'])
+
+  const onlineSameBudi = { id: 'sock-2', clientId: 'cid-budi-1', name: 'Budi' }
+  const { conversations: migrated, remappedKeys } = reconcileConversationsWithOnlineUsers(state, [onlineSameBudi])
+  assert.equal(remappedKeys['name:budi'], 'cid:cid-budi-1')
+  assert.equal(migrated['name:budi'], undefined)
+  assert.equal(migrated['cid:cid-budi-1'].messages[0].text, 'Pesan lama')
+
+  const anotherBudi = { id: 'sock-3', clientId: 'cid-budi-2', name: 'Budi' }
+  const key2 = resolvePeerKey(migrated, anotherBudi)
+  assert.equal(key2, 'cid:cid-budi-2')
+})
+
+test('single message delete supports tombstone, ownership guard, local remove, and clear all', () => {
+  const peer = { id: 'sock-b', clientId: 'cid-b', name: 'Budi' }
+  let state = {}
+  state = appendMessageToConversations(state, peer, {
+    id: 'sent-1',
+    type: 'text',
+    direction: 'sent',
+    text: 'Rahasia',
+    timestamp: 1000
+  }).conversations
+  state = appendMessageToConversations(state, peer, {
+    id: 'recv-1',
+    type: 'text',
+    direction: 'received',
+    text: 'Siap',
+    timestamp: 2000
+  }).conversations
+
+  const key = 'cid:cid-b'
+
+  // Peer cannot spoof-delete sender's own sent message.
+  const spoofAttempt = markMessageDeletedInConversations(state, key, 'sent-1', 'peer', {
+    expectedDirection: 'received'
+  })
+  assert.equal(spoofAttempt.changed, false)
+
+  // Peer deletes their own received message for everyone.
+  const peerDeleted = markMessageDeletedInConversations(state, key, 'recv-1', 'peer', {
+    expectedDirection: 'received'
+  })
+  assert.equal(peerDeleted.changed, true)
+  assert.equal(peerDeleted.conversations[key].messages[1].deleted, true)
+  assert.equal(peerDeleted.conversations[key].messages[1].text, '')
+  assert.equal(peerDeleted.conversations[key].messages[1].deletedBy, 'peer')
+
+  // Sender deletes own message as tombstone.
+  const senderDeleted = markMessageDeletedInConversations(peerDeleted.conversations, key, 'sent-1', 'me')
+  assert.equal(senderDeleted.conversations[key].messages[0].deleted, true)
+  assert.equal(senderDeleted.conversations[key].messages[0].deletedBy, 'me')
+
+  // Delete for me removes the message/tombstone row completely.
+  const removedOne = removeMessageInConversations(senderDeleted.conversations, key, 'sent-1')
+  assert.equal(removedOne[key].messages.length, 1)
+
+  // Clear single conversation & clear all conversations.
+  const clearedOne = clearConversationMessages(removedOne, key)
+  assert.equal(clearedOne[key], undefined)
+  assert.deepEqual(clearAllConversationMessages(), {})
+})
+
+test('rename migrates saved chat history to the new owner name', () => {
+  const storage = createMemoryStorage()
+  const { conversations } = appendMessageToConversations({}, { id: 's1', name: 'Budi' }, {
+    id: 'm1',
+    type: 'text',
+    direction: 'sent',
+    text: 'Hai',
+    timestamp: 1000
+  })
+  saveConversations('Darfin', conversations, storage)
+  migrateConversationOwner('Darfin', 'Darfin Baru', storage)
+  assert.deepEqual(loadConversations('Darfin', storage), {})
+  assert.equal(loadConversations('Darfin Baru', storage)['name:budi'].messages[0].text, 'Hai')
+})
+
+test('SignalingRoom handles clientId, ping/pong, chat id, and chat-delete forwarding', () => {
+  const room = new SignalingRoom({}, {})
+  const inbox = { A: [], B: [] }
+  const userA = {
+    id: 'sock-A',
+    name: null,
+    clientId: null,
+    socket: { send: raw => inbox.A.push(JSON.parse(raw)) }
+  }
+  const userB = {
+    id: 'sock-B',
+    name: null,
+    clientId: null,
+    socket: { send: raw => inbox.B.push(JSON.parse(raw)) }
+  }
+
+  room.handleMessage(userA, JSON.stringify({ type: 'register', name: 'Darfin', clientId: 'cid-A' }))
+  room.handleMessage(userB, JSON.stringify({ type: 'register', name: 'Budi', clientId: 'cid-B' }))
+
+  const regA = inbox.A.find(m => m.type === 'registered')
+  assert.equal(regA.clientId, 'cid-A')
+  assert.ok(regA.capabilities.includes('chat-delete'))
+  assert.ok(regA.capabilities.includes('ping'))
+
+  const usersForB = inbox.B.filter(m => m.type === 'users').at(-1)
+  assert.deepEqual(usersForB.users, [
+    { id: 'sock-A', name: 'Darfin', clientId: 'cid-A' },
+    { id: 'sock-B', name: 'Budi', clientId: 'cid-B' }
+  ])
+
+  room.handleMessage(userA, JSON.stringify({ type: 'ping' }))
+  assert.equal(inbox.A.at(-1).type, 'pong')
+
+  room.handleMessage(userA, JSON.stringify({ type: 'chat', id: 'msg-123', to: 'sock-B', message: 'Tes pesan' }))
+  const forwardedChat = inbox.B.at(-1)
+  assert.equal(forwardedChat.type, 'chat')
+  assert.equal(forwardedChat.id, 'msg-123')
+  assert.equal(forwardedChat.fromClientId, 'cid-A')
+  assert.equal(forwardedChat.message, 'Tes pesan')
+
+  room.handleMessage(userA, JSON.stringify({ type: 'chat-delete', to: 'sock-B', messageId: 'msg-123' }))
+  const forwardedDelete = inbox.B.at(-1)
+  assert.equal(forwardedDelete.type, 'chat-delete')
+  assert.equal(forwardedDelete.from, 'sock-A')
+  assert.equal(forwardedDelete.fromClientId, 'cid-A')
+  assert.equal(forwardedDelete.messageId, 'msg-123')
+})

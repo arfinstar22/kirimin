@@ -50,7 +50,7 @@ Urutan prioritas rute untuk setiap transfer:
 
 ### 3.6 Chat Real-Time
 - Pesan teks per pasangan pengguna (`chat`, maks. 2000 karakter) dan indikator mengetik (`typing`, timeout 3 detik).
-- Pesan sistem otomatis saat berkas berhasil dikirim atau diterima, dengan pembersihan otomatis saat pergantian tanggal.
+- Pesan sistem otomatis saat berkas berhasil dikirim atau diterima; seluruh riwayat chat disimpan secara persisten di `localStorage` per pengguna beserta opsi hapus 1 pesan (tombstone ala WhatsApp) dan hapus semua pesan.
 
 ## 4. Arsitektur & Kontrak Teknis
 

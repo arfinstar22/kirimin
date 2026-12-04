@@ -162,7 +162,7 @@ export class SignalingRoom {
     server.accept()
     console.log('[DO-WS] Server accepted');
 
-    const user = { socket: server, id: crypto.randomUUID(), name: null }
+    const user = { socket: server, id: crypto.randomUUID(), name: null, clientId: null }
     this.sockets.set(server, user)
     console.log('[DO-WS] Socket registered');
 
@@ -204,7 +204,12 @@ export class SignalingRoom {
     }
 
     if (message.type === 'register') {
-      this.register(user, message.name)
+      this.register(user, message.name, message.clientId)
+      return
+    }
+
+    if (message.type === 'ping') {
+      this.send(user, { type: 'pong', timestamp: Date.now() })
       return
     }
 
@@ -228,6 +233,11 @@ export class SignalingRoom {
       return
     }
 
+    if (message.type === 'chat-delete') {
+      this.forwardChatDelete(user, message)
+      return
+    }
+
     if (message.type === 'typing') {
       if (typeof message.to !== 'string' || typeof message.isTyping !== 'boolean') {
         this.sendError(user, 'Invalid typing payload')
@@ -248,7 +258,7 @@ export class SignalingRoom {
     this.sendError(user, 'Unknown message type')
   }
 
-  register(user, name) {
+  register(user, name, clientId = null) {
     if (typeof name !== 'string') {
       this.sendError(user, 'Username is required')
       return
@@ -260,10 +270,20 @@ export class SignalingRoom {
       return
     }
 
+    const cleanClientId = typeof clientId === 'string'
+      ? clientId.trim().replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 64)
+      : ''
+
     if (user.name) this.users.delete(user.id)
     user.name = cleanName
+    user.clientId = cleanClientId || null
     this.users.set(user.id, user)
-    this.send(user, { type: 'registered', id: user.id })
+    this.send(user, {
+      type: 'registered',
+      id: user.id,
+      clientId: user.clientId,
+      capabilities: ['chat-id', 'chat-delete', 'ping']
+    })
     this.broadcastUsers()
   }
 
@@ -330,7 +350,9 @@ export class SignalingRoom {
   }
 
   broadcastUsers() {
-    const users = [...this.users.values()].map(({ id, name }) => ({ id, name }))
+    const users = [...this.users.values()].map(({ id, name, clientId }) => (
+      clientId ? { id, name, clientId } : { id, name }
+    ))
     for (const user of this.users.values()) this.send(user, { type: 'users', users })
   }
 
@@ -387,6 +409,9 @@ export class SignalingRoom {
     }
 
     const cleanMessage = message.message.trim().slice(0, 2000)
+    const cleanId = typeof message.id === 'string'
+      ? message.id.trim().replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 64)
+      : ''
     const recipient = this.users.get(message.to)
     if (!recipient) {
       return
@@ -394,9 +419,43 @@ export class SignalingRoom {
 
     this.send(recipient, {
       type: 'chat',
+      id: cleanId || crypto.randomUUID(),
       from: user.id,
+      ...(user.clientId ? { fromClientId: user.clientId } : {}),
       fromName: user.name,
       message: cleanMessage,
+      timestamp: Date.now()
+    })
+  }
+
+  forwardChatDelete(user, message) {
+    if (!user.name) {
+      this.sendError(user, 'Register before deleting chat')
+      return
+    }
+
+    if (typeof message.to !== 'string' || !message.to) {
+      return
+    }
+
+    const cleanMessageId = typeof message.messageId === 'string'
+      ? message.messageId.trim().replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 64)
+      : ''
+    if (!cleanMessageId) {
+      return
+    }
+
+    const recipient = this.users.get(message.to)
+    if (!recipient) {
+      return
+    }
+
+    this.send(recipient, {
+      type: 'chat-delete',
+      from: user.id,
+      ...(user.clientId ? { fromClientId: user.clientId } : {}),
+      fromName: user.name,
+      messageId: cleanMessageId,
       timestamp: Date.now()
     })
   }

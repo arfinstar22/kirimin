@@ -11,7 +11,7 @@ Aplikasi berbagi berkas langsung antar perangkat (P2P) berbasis web dan PWA, den
   - `P2P via TURN`: Terowongan UDP/TCP terenkripsi end-to-end lewat Cloudflare Realtime TURN saat salah satu pihak berada di balik Symmetric NAT / CGNAT seluler.
   - `Relay Server`: Fallback otomatis lewat WebSocket jika WebRTC tidak tersedia atau gagal terhubung.
 - **Konfirmasi Penyimpanan End-to-End**: Pengirim menunggu tanda terima (`file-ack` / `file-complete`) setelah berkas benar-benar tersimpan di IndexedDB penerima (`kirimin-db`).
-- **Chat & Indikator Mengetik**: Percakapan real-time per pengguna beserta riwayat transfer sistem dan pembersihan otomatis pergantian hari.
+- **Chat & Indikator Mengetik**: Percakapan real-time per pengguna dengan riwayat persisten di browser, hapus 1 pesan (untuk semua / untuk saya), dan hapus semua pesan.
 - **Manajer Berkas Lokal**: Penyimpanan sementara di browser menggunakan IndexedDB (`received-files`), pencarian berkas, unduh ulang, dan hapus.
 - **PWA Support**: Dapat diinstal dan auto-update via `vite-plugin-pwa`.
 

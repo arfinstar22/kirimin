@@ -610,6 +610,12 @@ label[tabindex]:focus-visible {
   flex-shrink: 0;
 }
 
+.contact-avatar.offline {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
 .contact-online-dot {
   position: absolute;
   right: -2px;
@@ -619,6 +625,19 @@ label[tabindex]:focus-visible {
   border-radius: 50%;
   background: var(--success);
   border: 2px solid var(--surface);
+}
+
+.contact-online-dot.offline {
+  background: var(--muted);
+}
+
+.contacts-section-label {
+  padding: 12px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
 }
 
 .contact-meta {
@@ -653,6 +672,20 @@ label[tabindex]:focus-visible {
 .contact-preview {
   font-size: 12.5px;
   color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.contact-preview.deleted {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-style: italic;
+  max-width: 100%;
+}
+
+.contact-preview.deleted span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -914,6 +947,35 @@ label[tabindex]:focus-visible {
   color: var(--primary-accent);
 }
 
+.stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-clear-chat {
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-clear-chat:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+}
+
 .btn-send-file {
   height: 38px;
   padding: 0 14px;
@@ -931,12 +993,22 @@ label[tabindex]:focus-visible {
   flex-shrink: 0;
 }
 
-.btn-send-file:hover {
+.btn-send-file:hover:not(.disabled) {
   background: var(--primary-hover);
 }
 
-.btn-send-file:active {
+.btn-send-file:active:not(.disabled) {
   transform: scale(0.98);
+}
+
+.btn-send-file.disabled,
+.composer-attach.disabled {
+  opacity: 0.45;
+}
+
+.composer-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 /* Active Transfers Strip */
@@ -1240,8 +1312,13 @@ label[tabindex]:focus-visible {
 }
 
 .msg-row {
+  position: relative;
   display: flex;
   flex-direction: column;
+}
+
+.msg-row.menu-open {
+  z-index: 25;
 }
 
 .msg-row.sent {
@@ -1252,8 +1329,115 @@ label[tabindex]:focus-visible {
   align-items: flex-start;
 }
 
+.msg-row-inner {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: min(82%, 560px);
+}
+
+.msg-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.msg-action-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: scale(0.92);
+  box-shadow: var(--shadow-sm);
+  transition: opacity 0.14s ease, transform 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.msg-row:hover .msg-action-btn,
+.msg-row:focus-within .msg-action-btn,
+.msg-menu-wrap.open .msg-action-btn {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.msg-action-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+@media (hover: none) {
+  .msg-action-btn {
+    opacity: 0.72;
+    transform: scale(1);
+  }
+}
+
+.msg-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  min-width: 178px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: fadeSlide 0.14s ease;
+}
+
+.msg-menu.align-right {
+  right: 0;
+}
+
+.msg-menu.align-left {
+  left: 0;
+}
+
+.msg-menu.open-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.msg-menu-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.msg-menu-item:hover {
+  background: var(--soft);
+  color: var(--primary);
+}
+
+:root.dark .msg-menu-item:hover {
+  color: var(--primary-accent);
+}
+
+.msg-menu-item.danger:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 .msg-bubble {
-  max-width: min(74%, 520px);
+  max-width: 100%;
   padding: 10px 14px;
   border-radius: 16px;
   background: var(--surface);
@@ -1275,11 +1459,39 @@ label[tabindex]:focus-visible {
   border-bottom-left-radius: 4px;
 }
 
+.msg-bubble.deleted {
+  background: var(--surface-2);
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  box-shadow: none;
+}
+
+.msg-row.sent .msg-bubble.deleted {
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  border: 1px dashed color-mix(in srgb, var(--primary) 30%, var(--border));
+  color: var(--muted);
+  box-shadow: none;
+}
+
+:root.dark .msg-row.sent .msg-bubble.deleted {
+  background: color-mix(in srgb, var(--primary) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--primary-accent) 30%, var(--border));
+}
+
 .msg-bubble p {
   margin: 0;
   font-size: 14px;
   line-height: 1.5;
   white-space: pre-wrap;
+}
+
+.msg-bubble .msg-deleted-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-style: italic;
+  font-size: 13px;
+  opacity: 0.92;
 }
 
 .msg-time {
@@ -1294,8 +1506,12 @@ label[tabindex]:focus-visible {
   color: rgba(255, 255, 255, 0.78);
 }
 
+.msg-row.sent .msg-bubble.deleted .msg-time {
+  color: var(--muted);
+}
+
 .file-bubble {
-  max-width: min(82%, 400px);
+  max-width: min(100%, 400px);
   padding: 11px 13px;
   border-radius: 14px;
   background: var(--surface);
@@ -1762,6 +1978,29 @@ label[tabindex]:focus-visible {
   background: var(--bg);
 }
 
+.btn-danger {
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 600;
+  transition: filter 0.15s ease;
+}
+
+.btn-danger:hover {
+  filter: brightness(0.92);
+}
+
+.confirm-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
 .file-manager-list {
   flex: 1;
   min-height: 0;
@@ -1920,6 +2159,16 @@ label[tabindex]:focus-visible {
     padding: 4px;
   }
 
+  .btn-clear-chat span {
+    display: none;
+  }
+
+  .btn-clear-chat {
+    width: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+
   .btn-send-file span {
     display: none;
   }
@@ -1928,6 +2177,10 @@ label[tabindex]:focus-visible {
     width: 38px;
     padding: 0;
     justify-content: center;
+  }
+
+  .msg-row-inner {
+    max-width: 92%;
   }
 
   .composer-send span {

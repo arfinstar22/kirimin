@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import Peer from 'simple-peer-light'
 import {
   ArrowLeft,
   ArrowsClockwise,
   Bell,
+  CaretDown,
   CheckCircle,
   CloudArrowUp,
+  Copy,
   DownloadSimple,
   File,
   FileArchive,
@@ -20,6 +22,7 @@ import {
   PaperPlaneRight,
   Paperclip,
   PencilSimple,
+  Prohibit,
   SignOut,
   Sun,
   Trash,
@@ -30,6 +33,25 @@ import {
 } from '@phosphor-icons/react'
 import { FileTransfers } from './fileTransfers'
 import { saveReceivedFile, getAllReceivedFiles, getReceivedFile, markDownloaded, deleteReceivedFile } from './storage/fileStore'
+import {
+  appendMessageToConversations,
+  clearAllConversationMessages,
+  clearConversationMessages,
+  clearStoredAuth,
+  getOrCreateClientId,
+  getSavedActivePeerKey,
+  getStoredAuth,
+  loadConversations,
+  markConversationRead,
+  markMessageDeletedInConversations,
+  migrateConversationOwner,
+  reconcileConversationsWithOnlineUsers,
+  removeMessageInConversations,
+  resolvePeerKey,
+  saveActivePeerKey,
+  saveConversations,
+  saveStoredAuth
+} from './storage/chatStore'
 
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'wss://kirimin-signaling.darfinstar.workers.dev/ws'
 
@@ -217,15 +239,19 @@ function routeLabel(routeType) {
 export default function App() {
   const prefersDark = useMediaQuery('(prefers-color-scheme: dark)')
   const [dark, setDark] = useState(prefersDark)
-  const savedName = typeof window !== 'undefined' ? sessionStorage.getItem('kirimin_username') : null
-  const isAuthenticated = typeof window !== 'undefined' ? sessionStorage.getItem('kirimin_authenticated') === 'true' : false
-  const [name, setName] = useState(savedName || '')
+  const [initialAuth] = useState(() => getStoredAuth())
+  const [name, setName] = useState(initialAuth.name)
   const [pin, setPin] = useState('')
   const [loginError, setLoginError] = useState('')
-  const [joined, setJoined] = useState(isAuthenticated && !!savedName)
+  const [joined, setJoined] = useState(initialAuth.authenticated && !!initialAuth.name)
   const [users, setUsers] = useState([])
   const [contactQuery, setContactQuery] = useState('')
-  const [selected, setSelected] = useState(null)
+  const [conversations, setConversations] = useState(() => (
+    initialAuth.authenticated && initialAuth.name ? loadConversations(initialAuth.name) : {}
+  ))
+  const [activePeerKey, setActivePeerKey] = useState(() => (
+    initialAuth.authenticated && initialAuth.name ? getSavedActivePeerKey() : null
+  ))
   const [sendingFiles, setSendingFiles] = useState([])
   const [receiving, setReceiving] = useState(null)
   const [history, setHistory] = useState(() => {
@@ -260,27 +286,42 @@ export default function App() {
   const [showRename, setShowRename] = useState(false)
   const [renameValue, setRenameValue] = useState('')
   const [renameError, setRenameError] = useState('')
+  const [openMsgMenuId, setOpenMsgMenuId] = useState(null)
+  const [confirmModal, setConfirmModal] = useState(null)
 
   const reconnectAttemptRef = useRef(0)
   const reconnectTimerRef = useRef(null)
   const shouldReconnectRef = useRef(true)
   const nameRef = useRef(name)
   const socketIdRef = useRef(socketId)
+  const clientIdRef = useRef(initialAuth.authenticated && initialAuth.name ? getOrCreateClientId(initialAuth.name) : null)
+  const serverCapabilitiesRef = useRef([])
   const forceLogoutReceivedRef = useRef(false)
   const profileContainerRef = useRef(null)
   const notificationWrapRef = useRef(null)
 
-  const [chatOpen, setChatOpen] = useState(null)
-  const chatOpenRef = useRef(null)
-  const [chatMessages, setChatMessages] = useState({})
+  const conversationsRef = useRef(conversations)
+  const activePeerKeyRef = useRef(activePeerKey)
+  const activeSocketIdRef = useRef(null)
+  const prevChatScrollMetaRef = useRef({ peerKey: null, count: 0 })
   const [chatInput, setChatInput] = useState('')
-  const [unreadCount, setUnreadCount] = useState({})
   const [typingUsers, setTypingUsers] = useState({})
   const typingTimeoutsRef = useRef({})
   const typingTimerRef = useRef(null)
   const typingStateRef = useRef({ active: false, recipientId: null })
   const turnServersRef = useRef([])
   const turnFetchStateRef = useRef('idle')
+
+  const findPeerMeta = useCallback((socketUserId, fallbackName = 'Seseorang', fallbackClientId = null) => {
+    const matched = usersRef.current.find(user => user.id === socketUserId)
+    if (matched) return matched
+    const convMatch = Object.values(conversationsRef.current).find(conv => conv.lastSocketId === socketUserId)
+    return {
+      id: socketUserId,
+      name: convMatch?.peerName || fallbackName,
+      clientId: fallbackClientId || convMatch?.peerClientId || null
+    }
+  }, [])
 
   const loadReceivedFiles = useCallback(async () => {
     try {
@@ -294,27 +335,24 @@ export default function App() {
 
   const addSystemMessage = useCallback((userId, type, fileName, fileSize, recordId = null) => {
     if (!userId) return
-    setChatMessages(prev => {
-      const userMessages = prev[userId] || []
-      return {
-        ...prev,
-        [userId]: [...userMessages, {
-          type: 'system',
-          systemType: type,
-          fileName,
-          fileSize,
-          recordId,
-          timestamp: Date.now()
-        }]
-      }
+    const peer = findPeerMeta(userId)
+    setConversations(prev => {
+      const targetKey = resolvePeerKey(prev, peer)
+      const isActive = activePeerKeyRef.current === targetKey
+      const { conversations: next } = appendMessageToConversations(prev, peer, {
+        id: generateId(),
+        type: 'system',
+        direction: type === 'sent' ? 'sent' : 'received',
+        systemType: type,
+        fileName,
+        fileSize,
+        recordId,
+        timestamp: Date.now(),
+        deleted: false
+      }, { incrementUnread: !isActive })
+      return next
     })
-    if (chatOpenRef.current !== userId) {
-      setUnreadCount(prev => ({
-        ...prev,
-        [userId]: (prev[userId] || 0) + 1
-      }))
-    }
-  }, [])
+  }, [findPeerMeta])
 
   const fetchTurnServers = useCallback(async () => {
     if (turnFetchStateRef.current === 'loading') return
@@ -391,7 +429,7 @@ export default function App() {
   }, [])
 
   const sendTypingEvent = useCallback((isTyping, recipientId = null) => {
-    const targetId = recipientId || chatOpenRef.current
+    const targetId = recipientId || activeSocketIdRef.current
     if (!targetId) return
     const s = socketRef.current
     if (!s || s.readyState !== WebSocket.OPEN) return
@@ -424,9 +462,11 @@ export default function App() {
       return
     }
 
+    if (!activeSocketIdRef.current) return
+
     if (!typingStateRef.current.active) {
       typingStateRef.current.active = true
-      typingStateRef.current.recipientId = chatOpenRef.current
+      typingStateRef.current.recipientId = activeSocketIdRef.current
       sendTypingEvent(true)
     }
 
@@ -460,16 +500,20 @@ export default function App() {
     }
   }, [loadReceivedFiles])
 
-  const handleDeleteFile = useCallback(async (id) => {
-    if (!window.confirm('Hapus berkas ini secara permanen?')) return
+  const executeDeleteFile = useCallback(async (id) => {
     try {
       await deleteReceivedFile(id)
       await loadReceivedFiles()
+      setNotify({ type: 'success', message: 'Berkas berhasil dihapus.' })
     } catch (err) {
       if (import.meta.env.DEV) console.error('[files] delete failed:', err)
       setNotify({ type: 'error', message: 'Gagal menghapus berkas.' })
     }
   }, [loadReceivedFiles])
+
+  const handleDeleteFile = useCallback((file) => {
+    setConfirmModal({ kind: 'delete-file', id: file.id, name: file.name })
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -501,6 +545,9 @@ export default function App() {
       if (notificationWrapRef.current && !notificationWrapRef.current.contains(event.target)) {
         setShowNotifications(false)
       }
+      if (!event.target.closest?.('.msg-menu-wrap')) {
+        setOpenMsgMenuId(null)
+      }
     }
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
@@ -508,6 +555,8 @@ export default function App() {
         setShowNotifications(false)
         setShowRename(false)
         setShowFileManager(false)
+        setOpenMsgMenuId(null)
+        setConfirmModal(null)
       }
     }
     document.addEventListener('mousedown', handleClickOutside)
@@ -540,50 +589,20 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    let timer = null
-    let lastDate = new Date().toDateString()
-
-    const checkDateAndClear = () => {
-      const today = new Date().toDateString()
-      if (today !== lastDate) {
-        lastDate = today
-        setChatMessages({})
-      }
+    conversationsRef.current = conversations
+    if (joined && nameRef.current) {
+      saveConversations(nameRef.current, conversations)
     }
-
-    const scheduleMidnightCleanup = () => {
-      const now = new Date()
-      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
-      const ms = Math.max(1000, nextMidnight.getTime() - now.getTime())
-      timer = setTimeout(() => {
-        checkDateAndClear()
-        scheduleMidnightCleanup()
-      }, ms)
-    }
-
-    scheduleMidnightCleanup()
-    const handleFocusOrVisibility = () => checkDateAndClear()
-    window.addEventListener('focus', handleFocusOrVisibility)
-    document.addEventListener('visibilitychange', handleFocusOrVisibility)
-
-    return () => {
-      if (timer) clearTimeout(timer)
-      window.removeEventListener('focus', handleFocusOrVisibility)
-      document.removeEventListener('visibilitychange', handleFocusOrVisibility)
-    }
-  }, [])
+  }, [conversations, joined])
 
   useEffect(() => {
-    chatOpenRef.current = chatOpen
-  }, [chatOpen])
+    activePeerKeyRef.current = activePeerKey
+    if (joined) saveActivePeerKey(activePeerKey)
+  }, [activePeerKey, joined])
 
   useEffect(() => {
     nameRef.current = name
   }, [name])
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [chatMessages, chatOpen, typingUsers])
 
   useEffect(() => {
     if (!joined) return
@@ -591,7 +610,31 @@ export default function App() {
 
     const MAX_RECONNECT_DELAY = 30000
     const BASE_DELAY = 1000
+    const HEARTBEAT_INTERVAL = 25000
+    const PONG_TIMEOUT = 10000
     const queue = fileQueueRef.current
+    let heartbeatTimer = null
+    let pongTimeoutTimer = null
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
+      if (pongTimeoutTimer) {
+        clearTimeout(pongTimeoutTimer)
+        pongTimeoutTimer = null
+      }
+    }
+
+    const clearAllTyping = () => {
+      for (const timer of Object.values(typingTimeoutsRef.current)) {
+        clearTimeout(timer)
+      }
+      typingTimeoutsRef.current = {}
+      setTypingUsers({})
+    }
+
     const transfers = new FileTransfers({
       getSocket: () => socketRef.current,
       createPeer: initiator => {
@@ -599,12 +642,17 @@ export default function App() {
         attachIceDiagnostics(peer, initiator ? 'sender' : 'receiver')
         return peer
       },
-      nameOf: id => usersRef.current.find(user => user.id === id)?.name || 'Seseorang',
+      nameOf: id => findPeerMeta(id).name || 'Seseorang',
       save: saveReceivedFile,
       progress: (session, info) => {
         if (transfersRef.current !== transfers) return
-        if (info) setReceiving({ ...info, session, from: session.from })
-        else setReceiving(current => current?.session === session ? null : current)
+        if (info) {
+          const peer = findPeerMeta(session.from)
+          const peerKey = resolvePeerKey(conversationsRef.current, peer)
+          setReceiving({ ...info, session, from: session.from, peerKey })
+        } else {
+          setReceiving(current => current?.session === session ? null : current)
+        }
       },
       receiveError: message => setError(message),
       received: (record, from) => {
@@ -640,14 +688,15 @@ export default function App() {
 
     const handleSocketClosed = (ws, event) => {
       if (socketRef.current !== ws) return
+      clearHeartbeat()
+      clearAllTyping()
       socketRef.current = null
       wsRef.current = null
+      serverCapabilitiesRef.current = []
       transfers.socketClosed()
       usersRef.current = []
       socketIdRef.current = null
       setSocketId(null)
-      setSelected(null)
-      setChatOpen(null)
       setUsers([])
 
       if (event?.code === 4001 || event?.code === 4000) {
@@ -692,7 +741,9 @@ export default function App() {
         console.log('[WS] open')
         reconnectAttemptRef.current = 0
         setWsState('connected')
-        ws.send(JSON.stringify({ type: 'register', name: nameRef.current }))
+        const cid = clientIdRef.current || getOrCreateClientId(nameRef.current)
+        clientIdRef.current = cid
+        ws.send(JSON.stringify({ type: 'register', name: nameRef.current, clientId: cid }))
       }
 
       ws.onmessage = (event) => {
@@ -700,38 +751,70 @@ export default function App() {
         let message
         try { message = JSON.parse(event.data) } catch { return }
 
+        if (message.type === 'pong') {
+          if (pongTimeoutTimer) {
+            clearTimeout(pongTimeoutTimer)
+            pongTimeoutTimer = null
+          }
+          return
+        }
+
         if (message.type === 'registered') {
           console.log('[WS] registered:', message.id)
           socketIdRef.current = message.id
           setSocketId(message.id)
+          serverCapabilitiesRef.current = Array.isArray(message.capabilities) ? message.capabilities : []
+          clearHeartbeat()
+          if (serverCapabilitiesRef.current.includes('ping')) {
+            heartbeatTimer = setInterval(() => {
+              if (socketRef.current !== ws || ws.readyState !== WebSocket.OPEN) return
+              try {
+                ws.send(JSON.stringify({ type: 'ping' }))
+                if (pongTimeoutTimer) clearTimeout(pongTimeoutTimer)
+                pongTimeoutTimer = setTimeout(() => {
+                  if (socketRef.current === ws && ws.readyState === WebSocket.OPEN) {
+                    try { ws.close(4002, 'Heartbeat timeout') } catch { /* ignore */ }
+                  }
+                }, PONG_TIMEOUT)
+              } catch { /* ignore */ }
+            }, HEARTBEAT_INTERVAL)
+          }
         } else if (message.type === 'users') {
           const online = message.users || []
           usersRef.current = online
-          setUsers(online.filter(user => user.id !== socketIdRef.current))
-          setSelected(current => online.find(user => user.id === current?.id) || null)
-          setChatOpen(current => online.some(user => user.id === current) ? current : null)
+          const peers = online.filter(user => user.id !== socketIdRef.current)
+          setUsers(peers)
+          setConversations(prev => {
+            const { conversations: next, remappedKeys } = reconcileConversationsWithOnlineUsers(prev, peers)
+            const currentActive = activePeerKeyRef.current
+            if (currentActive && remappedKeys[currentActive]) {
+              setActivePeerKey(remappedKeys[currentActive])
+            }
+            return next
+          })
         } else if (message.type === 'typing') {
-          const fromId = message.from
-          const fromName = message.fromName
+          const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          const tKey = resolvePeerKey(conversationsRef.current, peer)
+          const fromName = message.fromName || peer.name
           const isTyping = message.isTyping
-          if (typingTimeoutsRef.current[fromId]) {
-            clearTimeout(typingTimeoutsRef.current[fromId])
-            delete typingTimeoutsRef.current[fromId]
+          if (typingTimeoutsRef.current[tKey]) {
+            clearTimeout(typingTimeoutsRef.current[tKey])
+            delete typingTimeoutsRef.current[tKey]
           }
           if (isTyping) {
-            setTypingUsers(prev => ({ ...prev, [fromId]: { name: fromName, timestamp: Date.now() } }))
-            typingTimeoutsRef.current[fromId] = setTimeout(() => {
+            setTypingUsers(prev => ({ ...prev, [tKey]: { name: fromName, timestamp: Date.now() } }))
+            typingTimeoutsRef.current[tKey] = setTimeout(() => {
               setTypingUsers(prev => {
                 const next = { ...prev }
-                delete next[fromId]
+                delete next[tKey]
                 return next
               })
-              delete typingTimeoutsRef.current[fromId]
+              delete typingTimeoutsRef.current[tKey]
             }, 3000)
           } else {
             setTypingUsers(prev => {
               const next = { ...prev }
-              delete next[fromId]
+              delete next[tKey]
               return next
             })
           }
@@ -743,35 +826,59 @@ export default function App() {
         } else if (message.type === 'force_logout') {
           forceLogoutReceivedRef.current = true
           shouldReconnectRef.current = false
+          clearHeartbeat()
           if (reconnectTimerRef.current) {
             clearTimeout(reconnectTimerRef.current)
             reconnectTimerRef.current = null
           }
-          sessionStorage.removeItem('kirimin_username')
-          sessionStorage.removeItem('kirimin_authenticated')
+          clearStoredAuth()
           setName('')
           setJoined(false)
+          setConversations({})
+          setActivePeerKey(null)
           setWsState('disconnected')
           setUsers([])
           setSocketId(null)
           wsRef.current?.close(4001, 'Force logout')
         } else if (message.type === 'renamed') {
-          setName(message.name)
+          const oldName = nameRef.current
+          const newName = message.name
+          migrateConversationOwner(oldName, newName)
+          saveStoredAuth(newName)
+          nameRef.current = newName
+          setName(newName)
           setShowRename(false)
         } else if (message.type === 'chat') {
-          const senderId = message.from
-          setChatMessages(prev => ({
-            ...prev,
-            [senderId]: [...(prev[senderId] || []), {
-              from: message.fromName,
+          const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          setConversations(prev => {
+            const targetKey = resolvePeerKey(prev, peer)
+            const isActive = activePeerKeyRef.current === targetKey
+            const { conversations: next } = appendMessageToConversations(prev, peer, {
+              id: message.id || generateId(),
+              type: 'text',
+              direction: 'received',
+              from: message.fromName || peer.name,
+              fromId: message.from,
               text: message.message,
-              timestamp: message.timestamp,
-              fromId: senderId
-            }]
-          }))
-          if (chatOpenRef.current !== senderId) {
-            setUnreadCount(prev => ({ ...prev, [senderId]: (prev[senderId] || 0) + 1 }))
-          }
+              timestamp: message.timestamp || Date.now(),
+              deleted: false
+            }, { incrementUnread: !isActive })
+            return next
+          })
+        } else if (message.type === 'chat-delete') {
+          const peer = findPeerMeta(message.from, message.fromName || 'Pengguna', message.fromClientId || null)
+          setConversations(prev => {
+            const targetKey = resolvePeerKey(prev, peer)
+            const { conversations: next, changed } = markMessageDeletedInConversations(
+              prev,
+              targetKey,
+              message.messageId,
+              'peer',
+              { expectedDirection: 'received' }
+            )
+            return changed ? next : prev
+          })
+          setOpenMsgMenuId(current => (current === message.messageId ? null : current))
         } else if (message.type.startsWith('file-')) {
           transfers.handleRelay(message)
         }
@@ -790,6 +897,7 @@ export default function App() {
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && shouldReconnectRef.current && (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED)) {
+        reconnectAttemptRef.current = 0
         connect()
       }
     }
@@ -801,6 +909,8 @@ export default function App() {
 
     return () => {
       shouldReconnectRef.current = false
+      clearHeartbeat()
+      clearAllTyping()
       window.removeEventListener('online', handleOnline)
       document.removeEventListener('visibilitychange', handleVisibility)
       if (reconnectTimerRef.current) {
@@ -812,8 +922,6 @@ export default function App() {
       transfers.dispose()
       setSendingFiles([])
       setReceiving(null)
-      setSelected(null)
-      setChatOpen(null)
       const ws = socketRef.current
       if (ws) {
         ws.onclose = null
@@ -825,7 +933,7 @@ export default function App() {
       socketRef.current = null
       wsRef.current = null
     }
-  }, [joined, fetchTurnServers, getPeerConfig, addSystemMessage])
+  }, [joined, fetchTurnServers, getPeerConfig, addSystemMessage, findPeerMeta])
 
   const join = async (e) => {
     e.preventDefault()
@@ -854,11 +962,14 @@ export default function App() {
       setLoginError('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.')
       return
     }
+    const cleanName = name.trim()
     forceLogoutReceivedRef.current = false
     shouldReconnectRef.current = true
-    nameRef.current = name.trim()
-    sessionStorage.setItem('kirimin_username', name.trim())
-    sessionStorage.setItem('kirimin_authenticated', 'true')
+    nameRef.current = cleanName
+    clientIdRef.current = getOrCreateClientId(cleanName)
+    saveStoredAuth(cleanName)
+    setConversations(loadConversations(cleanName))
+    setActivePeerKey(getSavedActivePeerKey())
     setJoined(true)
   }
 
@@ -894,24 +1005,24 @@ export default function App() {
       reconnectTimerRef.current = null
     }
     wsRef.current?.close(4000, 'Manual logout')
-    sessionStorage.removeItem('kirimin_username')
-    sessionStorage.removeItem('kirimin_authenticated')
+    clearStoredAuth()
     setName('')
     setPin('')
     setLoginError('')
     setJoined(false)
+    setConversations({})
+    setActivePeerKey(null)
     setWsState('disconnected')
     setUsers([])
     setSocketId(null)
     setShowProfile(false)
     setShowNotifications(false)
+    setOpenMsgMenuId(null)
+    setConfirmModal(null)
   }
 
   const clearHistory = () => {
-    if (window.confirm('Hapus semua riwayat transfer?')) {
-      localStorage.removeItem('kirimin_transfer_history')
-      setHistory([])
-    }
+    setConfirmModal({ kind: 'clear-history' })
   }
 
   const processFileQueue = useCallback(async () => {
@@ -925,7 +1036,7 @@ export default function App() {
           item.id === id ? { ...item, ...patch } : item
         ))
         try {
-          if (!transfers || !usersRef.current.some(user => user.id === recipient.id)) {
+          if (!transfers || !recipient.id || !usersRef.current.some(user => user.id === recipient.id)) {
             throw new Error('Penerima sudah offline. Pilih kembali pengguna yang online.')
           }
           setError(null)
@@ -951,10 +1062,53 @@ export default function App() {
     }
   }, [addSystemMessage])
 
+  const { onlineContacts, offlineContacts, allContacts, activeRecipient } = useMemo(() => {
+    const online = users
+      .map(u => {
+        const peerKey = resolvePeerKey(conversations, u)
+        const conv = conversations[peerKey]
+        return {
+          peerKey,
+          id: u.id,
+          name: u.name,
+          clientId: u.clientId || conv?.peerClientId || null,
+          online: true,
+          conv
+        }
+      })
+      .sort((a, b) => (b.conv?.updatedAt || 0) - (a.conv?.updatedAt || 0) || a.name.localeCompare(b.name))
+
+    const onlinePeerKeySet = new Set(online.map(c => c.peerKey))
+    const offline = Object.values(conversations)
+      .filter(conv => !onlinePeerKeySet.has(conv.peerKey) && (conv.messages.length > 0 || conv.peerKey === activePeerKey))
+      .map(conv => ({
+        peerKey: conv.peerKey,
+        id: conv.lastSocketId || null,
+        name: conv.peerName,
+        clientId: conv.peerClientId || null,
+        online: false,
+        conv
+      }))
+      .sort((a, b) => (b.conv?.updatedAt || 0) - (a.conv?.updatedAt || 0) || a.name.localeCompare(b.name))
+
+    const combined = [...online, ...offline]
+    const active = combined.find(c => c.peerKey === activePeerKey) || null
+    return {
+      onlineContacts: online,
+      offlineContacts: offline,
+      allContacts: combined,
+      activeRecipient: active
+    }
+  }, [users, conversations, activePeerKey])
+
+  useEffect(() => {
+    activeSocketIdRef.current = activeRecipient?.online ? activeRecipient.id : null
+  }, [activeRecipient])
+
   const handleFiles = useCallback((files, targetRecipient = null) => {
-    const recipient = targetRecipient || selected
-    if (!recipient) {
-      setNotify({ type: 'info', message: 'Pilih kontak online terlebih dahulu sebelum mengirim berkas.' })
+    const recipient = targetRecipient || activeRecipient
+    if (!recipient || !recipient.online || !recipient.id) {
+      setNotify({ type: 'info', message: 'Pilih kontak yang sedang online sebelum mengirim berkas.' })
       return
     }
     if (!files || files.length === 0) return
@@ -973,57 +1127,120 @@ export default function App() {
     fileQueueRef.current.push(...newFiles)
     setSendingFiles(prev => [...prev, ...newFiles])
     processFileQueue()
-  }, [processFileQueue, selected])
+  }, [processFileQueue, activeRecipient])
 
   const handleFileInputChange = useCallback((event) => {
     const files = event.target.files
     if (files && files.length) {
-      handleFiles(files, selected)
+      handleFiles(files, activeRecipient)
     }
     event.target.value = ''
-  }, [selected, handleFiles])
+  }, [activeRecipient, handleFiles])
 
-  const selectContact = useCallback((user) => {
-    if (!user || user.id === socketIdRef.current) return
-    if (chatOpenRef.current && chatOpenRef.current !== user.id) stopTyping()
-    setSelected(user)
-    setChatOpen(user.id)
-    setUnreadCount(prev => ({ ...prev, [user.id]: 0 }))
+  const selectContact = useCallback((contact) => {
+    if (!contact || (contact.id && contact.id === socketIdRef.current)) return
+    if (activePeerKeyRef.current && activePeerKeyRef.current !== contact.peerKey) stopTyping()
+    setOpenMsgMenuId(null)
+    setActivePeerKey(contact.peerKey)
+    setConversations(prev => markConversationRead(prev, contact.peerKey))
   }, [stopTyping])
 
   const closeActiveConversation = useCallback(() => {
     stopTyping()
-    setSelected(null)
-    setChatOpen(null)
+    setOpenMsgMenuId(null)
+    setActivePeerKey(null)
   }, [stopTyping])
 
   const sendChatMessage = () => {
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current)
     stopTyping()
     const text = chatInput.trim()
-    const targetId = selected?.id || chatOpen
-    if (!text || !targetId) return
+    if (!text || !activeRecipient || !activeRecipient.online || !activeRecipient.id) return
     const s = socketRef.current
     if (!s || s.readyState !== WebSocket.OPEN) return
-    const recipient = users.find(u => u.id === targetId)
-    if (!recipient) return
 
-    s.send(JSON.stringify({ type: 'chat', to: targetId, message: text }))
-    setChatMessages(prev => ({
-      ...prev,
-      [targetId]: [...(prev[targetId] || []), {
+    const msgId = generateId()
+    s.send(JSON.stringify({ type: 'chat', id: msgId, to: activeRecipient.id, message: text }))
+    setConversations(prev => {
+      const { conversations: next } = appendMessageToConversations(prev, activeRecipient, {
+        id: msgId,
+        type: 'text',
+        direction: 'sent',
         from: nameRef.current,
+        fromId: socketIdRef.current,
         text,
         timestamp: Date.now(),
-        fromId: socketIdRef.current
-      }]
-    }))
+        deleted: false
+      })
+      return next
+    })
     setChatInput('')
+  }
+
+  const handleCopyMessage = async (text) => {
+    setOpenMsgMenuId(null)
+    try {
+      await navigator.clipboard.writeText(text)
+      setNotify({ type: 'success', message: 'Pesan disalin ke papan klip.' })
+    } catch {
+      setNotify({ type: 'error', message: 'Gagal menyalin pesan.' })
+    }
+  }
+
+  const handleDeleteMessageForEveryone = (recipient, msg) => {
+    setOpenMsgMenuId(null)
+    if (!recipient || !msg?.id) return
+    setConversations(prev => {
+      const { conversations: next, changed } = markMessageDeletedInConversations(prev, recipient.peerKey, msg.id, 'me')
+      return changed ? next : prev
+    })
+
+    const s = socketRef.current
+    const canSync = recipient.online && recipient.id && s && s.readyState === WebSocket.OPEN && serverCapabilitiesRef.current.includes('chat-delete')
+    if (canSync) {
+      s.send(JSON.stringify({ type: 'chat-delete', to: recipient.id, messageId: msg.id }))
+      setNotify({ type: 'success', message: 'Pesan dihapus untuk semua.' })
+    } else if (!recipient.online) {
+      setNotify({ type: 'info', message: 'Kontak sedang offline. Pesan ditandai dihapus di perangkat ini.' })
+    } else {
+      setNotify({ type: 'info', message: 'Pesan ditandai dihapus di perangkat ini.' })
+    }
+  }
+
+  const handleDeleteMessageForMe = (peerKey, messageId) => {
+    setOpenMsgMenuId(null)
+    if (!peerKey || !messageId) return
+    setConversations(prev => removeMessageInConversations(prev, peerKey, messageId))
+    setNotify({ type: 'success', message: 'Pesan dihapus dari tampilan Anda.' })
+  }
+
+  const executeConfirmModal = async () => {
+    const action = confirmModal
+    if (!action) return
+    setConfirmModal(null)
+    if (action.kind === 'clear-chat') {
+      setConversations(prev => clearConversationMessages(prev, action.peerKey))
+      if (!action.online && activePeerKeyRef.current === action.peerKey) {
+        setActivePeerKey(null)
+      }
+      setNotify({ type: 'success', message: `Semua pesan dengan ${action.peerName} telah dihapus.` })
+    } else if (action.kind === 'clear-all-chats') {
+      setConversations(clearAllConversationMessages())
+      setActivePeerKey(null)
+      setShowProfile(false)
+      setNotify({ type: 'success', message: 'Seluruh riwayat chat telah dihapus.' })
+    } else if (action.kind === 'clear-history') {
+      localStorage.removeItem('kirimin_transfer_history')
+      setHistory([])
+      setNotify({ type: 'success', message: 'Riwayat transfer telah dihapus.' })
+    } else if (action.kind === 'delete-file') {
+      await executeDeleteFile(action.id)
+    }
   }
 
   const handleStageDragEnter = (e) => {
     e.preventDefault()
-    if (!selected) return
+    if (!activeRecipient?.online) return
     dragDepthRef.current += 1
     setIsDraggingOver(true)
   }
@@ -1042,10 +1259,24 @@ export default function App() {
     e.preventDefault()
     dragDepthRef.current = 0
     setIsDraggingOver(false)
-    if (selected && e.dataTransfer?.files?.length) {
-      handleFiles(e.dataTransfer.files, selected)
+    if (activeRecipient?.online && e.dataTransfer?.files?.length) {
+      handleFiles(e.dataTransfer.files, activeRecipient)
     }
   }
+
+  const currentChatMessages = activeRecipient ? (activeRecipient.conv?.messages || []) : []
+  const isActiveTyping = !!(activeRecipient && typingUsers[activeRecipient.peerKey])
+
+  useEffect(() => {
+    const prev = prevChatScrollMetaRef.current
+    const currentLen = currentChatMessages.length
+    const switchedPeer = prev.peerKey !== activePeerKey
+    const addedMessage = currentLen > prev.count
+    prevChatScrollMetaRef.current = { peerKey: activePeerKey, count: currentLen }
+    if (activePeerKey && (switchedPeer || addedMessage || isActiveTyping)) {
+      messagesEndRef.current?.scrollIntoView({ behavior: switchedPeer ? 'auto' : 'smooth' })
+    }
+  }, [activePeerKey, currentChatMessages.length, isActiveTyping])
 
   if (!joined) {
     return (
@@ -1134,26 +1365,76 @@ export default function App() {
     )
   }
 
-  const activeRecipient = selected
   const undownloadedCount = receivedFiles.filter(f => !f.downloaded).length
-  const filteredUsers = users.filter(u =>
-    u.name.toLowerCase().includes(contactQuery.trim().toLowerCase())
-  )
-  const currentChatMessages = activeRecipient ? (chatMessages[activeRecipient.id] || []) : []
+  const totalChatThreads = Object.values(conversations).filter(c => c.messages.length > 0).length
+  const queryLower = contactQuery.trim().toLowerCase()
+  const filteredOnline = onlineContacts.filter(c => c.name.toLowerCase().includes(queryLower))
+  const filteredOffline = offlineContacts.filter(c => c.name.toLowerCase().includes(queryLower))
   const activeOutgoing = sendingFiles.filter(f =>
-    (!activeRecipient || f.recipient.id === activeRecipient.id) &&
+    (!activeRecipient || f.recipient.peerKey === activeRecipient.peerKey || f.recipient.id === activeRecipient.id) &&
     ['connecting', 'sending', 'confirming', 'completed', 'failed'].includes(f.status)
   )
   const queuedCount = sendingFiles.filter(f =>
-    (!activeRecipient || f.recipient.id === activeRecipient.id) && f.status === 'queued'
+    (!activeRecipient || f.recipient.peerKey === activeRecipient.peerKey || f.recipient.id === activeRecipient.id) && f.status === 'queued'
   ).length
-  const showIncoming = receiving && (!activeRecipient || receiving.from === activeRecipient.id)
+  const showIncoming = receiving && (
+    !activeRecipient ||
+    receiving.peerKey === activeRecipient.peerKey ||
+    receiving.from === activeRecipient.id
+  )
 
   const recvPercent = receiving?.size ? Math.min(100, Math.round((receiving.received / receiving.size) * 100)) : 0
   const recvSpeed = receiving ? formatSpeed(receiving.speed || 0) : ''
   const recvETA = (receiving && receiving.speed > 0 && receiving.received < receiving.size)
     ? `${Math.ceil((receiving.size - receiving.received) / receiving.speed)}s`
     : ''
+
+  const renderContactItem = (contact) => {
+    const msgs = contact.conv?.messages || []
+    const lastMsg = msgs[msgs.length - 1]
+    const isTyping = !!(contact.online && typingUsers[contact.peerKey])
+    const unread = contact.conv?.unreadCount || 0
+
+    let preview = contact.online
+      ? 'Online, siap berkirim pesan & file'
+      : 'Offline · riwayat chat tersimpan'
+    let previewDeleted = false
+
+    if (isTyping) {
+      preview = 'Sedang mengetik...'
+    } else if (lastMsg?.deleted) {
+      preview = lastMsg.deletedBy === 'me' ? 'Anda menghapus pesan ini' : 'Pesan ini telah dihapus'
+      previewDeleted = true
+    } else if (lastMsg?.type === 'system') {
+      preview = `${lastMsg.systemType === 'sent' ? 'Terkirim' : 'Diterima'}: ${lastMsg.fileName}`
+    } else if (lastMsg?.text) {
+      preview = lastMsg.text
+    }
+
+    return (
+      <button
+        key={contact.peerKey}
+        className={`contact-item ${activeRecipient?.peerKey === contact.peerKey ? 'active' : ''} ${contact.online ? '' : 'is-offline'}`}
+        onClick={() => selectContact(contact)}
+      >
+        <span className={`contact-avatar ${contact.online ? '' : 'offline'}`}>
+          {initials(contact.name)}
+          <span className={`contact-online-dot ${contact.online ? '' : 'offline'}`} />
+        </span>
+        <span className="contact-meta">
+          <span className="contact-top">
+            <span className="contact-name">{contact.name}</span>
+            {lastMsg && <span className="contact-time tabular">{formatTime(lastMsg.timestamp)}</span>}
+          </span>
+          <span className={`contact-preview ${isTyping ? 'typing' : ''} ${previewDeleted ? 'deleted' : ''}`}>
+            {previewDeleted && <Prohibit size={12} weight="bold" style={{ flexShrink: 0 }} />}
+            <span>{preview}</span>
+          </span>
+        </span>
+        {unread > 0 && <span className="unread-pill tabular">{unread > 9 ? '9+' : unread}</span>}
+      </button>
+    )
+  }
 
   return (
     <div className={`app-shell ${dark ? 'dark' : ''}`}>
@@ -1222,7 +1503,7 @@ export default function App() {
                             <DownloadSimple size={14} weight="bold" />
                             <span>Unduh</span>
                           </button>
-                          <button className="btn-sm danger" onClick={() => handleDeleteFile(file.id)} aria-label={`Hapus ${file.name}`}>
+                          <button className="btn-sm danger" onClick={() => handleDeleteFile(file)} aria-label={`Hapus ${file.name}`}>
                             <Trash size={14} />
                             <span>Hapus</span>
                           </button>
@@ -1275,6 +1556,15 @@ export default function App() {
                   <PencilSimple size={16} />
                   <span>Ganti Nama</span>
                 </button>
+                {totalChatThreads > 0 && (
+                  <button
+                    className="dropdown-action danger"
+                    onClick={() => { setShowProfile(false); setConfirmModal({ kind: 'clear-all-chats' }) }}
+                  >
+                    <Trash size={16} />
+                    <span>Hapus Semua Chat</span>
+                  </button>
+                )}
                 <button className="dropdown-action danger" onClick={handleLogout}>
                   <SignOut size={16} />
                   <span>Keluar</span>
@@ -1292,7 +1582,7 @@ export default function App() {
             <div className="pane-head">
               <div className="pane-title-row">
                 <h2>Pengguna Online</h2>
-                <span className="count-chip tabular">{users.length}</span>
+                <span className="count-chip tabular">{onlineContacts.length}</span>
               </div>
               <div className="search-box">
                 <span className="search-box-icon"><MagnifyingGlass size={15} /></span>
@@ -1307,52 +1597,25 @@ export default function App() {
             </div>
 
             <div className="contacts-scroll">
-              {filteredUsers.length === 0 ? (
+              {filteredOnline.length === 0 && filteredOffline.length === 0 ? (
                 <div className="empty-contacts">
                   <Users size={26} weight="duotone" />
                   <p>
-                    {users.length === 0
+                    {allContacts.length === 0
                       ? 'Menunggu pengguna lain bergabung ke ruang yang sama.'
                       : 'Tidak ada nama kontak yang cocok.'}
                   </p>
                 </div>
               ) : (
-                filteredUsers.map(u => {
-                  const msgs = chatMessages[u.id] || []
-                  const lastMsg = msgs[msgs.length - 1]
-                  const isTyping = !!typingUsers[u.id]
-                  const unread = unreadCount[u.id] || 0
-                  let preview = 'Online, siap berkirim pesan & file'
-                  if (isTyping) preview = 'Sedang mengetik...'
-                  else if (lastMsg?.type === 'system') {
-                    preview = `${lastMsg.systemType === 'sent' ? 'Terkirim' : 'Diterima'}: ${lastMsg.fileName}`
-                  } else if (lastMsg?.text) {
-                    preview = lastMsg.text
-                  }
-
-                  return (
-                    <button
-                      key={u.id}
-                      className={`contact-item ${activeRecipient?.id === u.id ? 'active' : ''}`}
-                      onClick={() => selectContact(u)}
-                    >
-                      <span className="contact-avatar">
-                        {initials(u.name)}
-                        <span className="contact-online-dot" />
-                      </span>
-                      <span className="contact-meta">
-                        <span className="contact-top">
-                          <span className="contact-name">{u.name}</span>
-                          {lastMsg && <span className="contact-time tabular">{formatTime(lastMsg.timestamp)}</span>}
-                        </span>
-                        <span className={`contact-preview ${isTyping ? 'typing' : ''}`}>
-                          {preview}
-                        </span>
-                      </span>
-                      {unread > 0 && <span className="unread-pill tabular">{unread > 9 ? '9+' : unread}</span>}
-                    </button>
-                  )
-                })
+                <>
+                  {filteredOnline.map(renderContactItem)}
+                  {filteredOffline.length > 0 && (
+                    <>
+                      <div className="contacts-section-label">Riwayat Tersimpan</div>
+                      {filteredOffline.map(renderContactItem)}
+                    </>
+                  )}
+                </>
               )}
             </div>
 
@@ -1406,7 +1669,7 @@ export default function App() {
               id="main-file-input"
               type="file"
               multiple
-              disabled={!activeRecipient}
+              disabled={!activeRecipient?.online}
               className="sr-only-input"
               onChange={handleFileInputChange}
             />
@@ -1467,21 +1730,49 @@ export default function App() {
                     >
                       <ArrowLeft size={18} />
                     </button>
-                    <span className="contact-avatar" style={{ width: 38, height: 38 }}>
+                    <span className={`contact-avatar ${activeRecipient.online ? '' : 'offline'}`} style={{ width: 38, height: 38 }}>
                       {initials(activeRecipient.name)}
-                      <span className="contact-online-dot" />
+                      <span className={`contact-online-dot ${activeRecipient.online ? '' : 'offline'}`} />
                     </span>
                     <div className="stage-peer-meta">
                       <h2>{activeRecipient.name}</h2>
-                      <small className={typingUsers[activeRecipient.id] ? 'typing' : ''}>
-                        {typingUsers[activeRecipient.id] ? 'Sedang mengetik...' : 'Online, siap kirim pesan & berkas'}
+                      <small className={isActiveTyping ? 'typing' : ''}>
+                        {isActiveTyping
+                          ? 'Sedang mengetik...'
+                          : activeRecipient.online
+                            ? 'Online, siap kirim pesan & berkas'
+                            : 'Sedang offline - riwayat chat tersimpan'}
                       </small>
                     </div>
                   </div>
-                  <label htmlFor="main-file-input" className="btn-send-file" style={{ cursor: 'pointer' }}>
-                    <UploadSimple size={16} weight="bold" />
-                    <span>Kirim Berkas</span>
-                  </label>
+                  <div className="stage-actions">
+                    {currentChatMessages.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-clear-chat"
+                        onClick={() => setConfirmModal({
+                          kind: 'clear-chat',
+                          peerKey: activeRecipient.peerKey,
+                          peerName: activeRecipient.name,
+                          online: activeRecipient.online
+                        })}
+                        aria-label="Hapus semua pesan di obrolan ini"
+                        title="Hapus semua pesan"
+                      >
+                        <Trash size={16} />
+                        <span>Hapus Chat</span>
+                      </button>
+                    )}
+                    <label
+                      htmlFor={activeRecipient.online ? 'main-file-input' : undefined}
+                      className={`btn-send-file ${activeRecipient.online ? '' : 'disabled'}`}
+                      style={{ cursor: activeRecipient.online ? 'pointer' : 'not-allowed' }}
+                      title={activeRecipient.online ? 'Kirim berkas' : 'Kontak sedang offline'}
+                    >
+                      <UploadSimple size={16} weight="bold" />
+                      <span>Kirim Berkas</span>
+                    </label>
+                  </div>
                 </div>
 
                 {error && (
@@ -1605,58 +1896,134 @@ export default function App() {
                       <p>
                         Kirim pesan teks lewat kolom di bawah, atau jatuhkan foto, video, dan dokumen apa saja langsung ke area ini untuk {activeRecipient.name}.
                       </p>
-                      <label htmlFor="main-file-input" className="btn-send-file" style={{ cursor: 'pointer', marginTop: 4 }}>
+                      <label
+                        htmlFor={activeRecipient.online ? 'main-file-input' : undefined}
+                        className={`btn-send-file ${activeRecipient.online ? '' : 'disabled'}`}
+                        style={{ cursor: activeRecipient.online ? 'pointer' : 'not-allowed', marginTop: 4 }}
+                      >
                         <UploadSimple size={15} weight="bold" />
                         <span>Pilih Berkas</span>
                       </label>
                     </div>
                   ) : (
                     currentChatMessages.map((msg, i) => {
-                      if (msg.type === 'system') {
-                        const isSent = msg.systemType === 'sent'
-                        const downloadable = !isSent && msg.recordId && receivedFiles.some(f => f.id === msg.recordId)
-                        return (
-                          <div key={i} className={`msg-row ${isSent ? 'sent' : 'received'}`}>
-                            <div className={`file-bubble ${isSent ? 'sent' : 'received'}`}>
-                              <span className="file-bubble-icon">
-                                <FileTypeIcon name={msg.fileName} size={20} />
-                              </span>
-                              <div className="file-bubble-info">
-                                <b>{msg.fileName}</b>
-                                <small className="tabular">
-                                  {isSent ? 'Berkas terkirim' : 'Berkas diterima'} · {formatSize(msg.fileSize)} · {formatTime(msg.timestamp)}
-                                </small>
-                              </div>
-                              {downloadable && (
+                      const msgKey = msg.id || `${msg.timestamp}-${i}`
+                      const isMenuOpen = openMsgMenuId === msgKey
+                      const openUp = currentChatMessages.length > 2 && i >= currentChatMessages.length - 2
+                      const isSent = msg.type === 'system'
+                        ? msg.systemType === 'sent'
+                        : (msg.direction ? msg.direction === 'sent' : msg.fromId === socketId)
+
+                      const actionMenu = (
+                        <div className={`msg-menu-wrap ${isMenuOpen ? 'open' : ''}`}>
+                          <button
+                            type="button"
+                            className="msg-action-btn"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setOpenMsgMenuId(current => (current === msgKey ? null : msgKey))
+                            }}
+                            aria-label="Opsi pesan"
+                            aria-expanded={isMenuOpen}
+                          >
+                            <CaretDown size={13} weight="bold" />
+                          </button>
+                          {isMenuOpen && (
+                            <div className={`msg-menu ${isSent ? 'align-right' : 'align-left'} ${openUp ? 'open-up' : ''}`} role="menu">
+                              {msg.type === 'text' && !msg.deleted && (
                                 <button
-                                  className="file-bubble-dl"
-                                  onClick={() => handleDownloadFile(msg.recordId)}
+                                  type="button"
+                                  className="msg-menu-item"
+                                  role="menuitem"
+                                  onClick={() => handleCopyMessage(msg.text)}
                                 >
-                                  <DownloadSimple size={14} weight="bold" />
-                                  <span>Unduh</span>
+                                  <Copy size={14} />
+                                  <span>Salin Pesan</span>
                                 </button>
                               )}
+                              {msg.type === 'text' && isSent && !msg.deleted && (
+                                <button
+                                  type="button"
+                                  className="msg-menu-item danger"
+                                  role="menuitem"
+                                  onClick={() => handleDeleteMessageForEveryone(activeRecipient, msg)}
+                                >
+                                  <Prohibit size={14} />
+                                  <span>{activeRecipient.online ? 'Hapus untuk Semua' : 'Tandai Dihapus'}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="msg-menu-item danger"
+                                role="menuitem"
+                                onClick={() => handleDeleteMessageForMe(activeRecipient.peerKey, msg.id)}
+                              >
+                                <Trash size={14} />
+                                <span>{msg.deleted ? 'Hapus dari Chat' : 'Hapus untuk Saya'}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )
+
+                      if (msg.type === 'system') {
+                        const downloadable = !isSent && msg.recordId && receivedFiles.some(f => f.id === msg.recordId)
+                        return (
+                          <div key={msgKey} className={`msg-row ${isSent ? 'sent' : 'received'} ${isMenuOpen ? 'menu-open' : ''}`}>
+                            <div className="msg-row-inner">
+                              {isSent && actionMenu}
+                              <div className={`file-bubble ${isSent ? 'sent' : 'received'}`}>
+                                <span className="file-bubble-icon">
+                                  <FileTypeIcon name={msg.fileName} size={20} />
+                                </span>
+                                <div className="file-bubble-info">
+                                  <b>{msg.fileName}</b>
+                                  <small className="tabular">
+                                    {isSent ? 'Berkas terkirim' : 'Berkas diterima'} · {formatSize(msg.fileSize)} · {formatTime(msg.timestamp)}
+                                  </small>
+                                </div>
+                                {downloadable && (
+                                  <button
+                                    className="file-bubble-dl"
+                                    onClick={() => handleDownloadFile(msg.recordId)}
+                                  >
+                                    <DownloadSimple size={14} weight="bold" />
+                                    <span>Unduh</span>
+                                  </button>
+                                )}
+                              </div>
+                              {!isSent && actionMenu}
                             </div>
                           </div>
                         )
                       }
 
-                      const isSent = msg.fromId === socketId
                       return (
-                        <div key={i} className={`msg-row ${isSent ? 'sent' : 'received'}`}>
-                          <div className="msg-bubble">
-                            <p>{msg.text}</p>
-                            <span className="msg-time tabular">{formatTime(msg.timestamp)}</span>
+                        <div key={msgKey} className={`msg-row ${isSent ? 'sent' : 'received'} ${isMenuOpen ? 'menu-open' : ''}`}>
+                          <div className="msg-row-inner">
+                            {isSent && actionMenu}
+                            <div className={`msg-bubble ${msg.deleted ? 'deleted' : ''}`}>
+                              {msg.deleted ? (
+                                <p className="msg-deleted-text">
+                                  <Prohibit size={14} weight="bold" />
+                                  <span>{msg.deletedBy === 'me' ? 'Anda menghapus pesan ini' : 'Pesan ini telah dihapus'}</span>
+                                </p>
+                              ) : (
+                                <p>{msg.text}</p>
+                              )}
+                              <span className="msg-time tabular">{formatTime(msg.timestamp)}</span>
+                            </div>
+                            {!isSent && actionMenu}
                           </div>
                         </div>
                       )
                     })
                   )}
 
-                  {typingUsers[activeRecipient.id] && (
+                  {isActiveTyping && (
                     <div className="typing-row">
                       <span className="typing-dots"><span /><span /><span /></span>
-                      <span>{typingUsers[activeRecipient.id].name} sedang mengetik...</span>
+                      <span>{typingUsers[activeRecipient.peerKey].name} sedang mengetik...</span>
                     </div>
                   )}
                   <div ref={messagesEndRef} />
@@ -1672,17 +2039,26 @@ export default function App() {
 
                 <div className="composer">
                   <label
-                    htmlFor="main-file-input"
-                    className="composer-attach"
+                    htmlFor={activeRecipient.online ? 'main-file-input' : undefined}
+                    className={`composer-attach ${activeRecipient.online ? '' : 'disabled'}`}
                     aria-label="Lampirkan berkas"
-                    title="Lampirkan berkas"
+                    title={activeRecipient.online ? 'Lampirkan berkas' : 'Kontak sedang offline'}
+                    onClick={(e) => {
+                      if (!activeRecipient.online) {
+                        e.preventDefault()
+                        setNotify({ type: 'info', message: 'Kontak sedang offline. Tunggu hingga online untuk mengirim berkas.' })
+                      }
+                    }}
                   >
                     <Paperclip size={20} />
                   </label>
                   <input
                     type="text"
                     className="composer-input"
-                    placeholder={`Tulis pesan ke ${activeRecipient.name}...`}
+                    disabled={!activeRecipient.online}
+                    placeholder={activeRecipient.online
+                      ? `Tulis pesan ke ${activeRecipient.name}...`
+                      : `${activeRecipient.name} sedang offline (hanya mode baca)`}
                     value={chatInput}
                     onChange={handleChatInput}
                     onKeyDown={(e) => {
@@ -1694,7 +2070,7 @@ export default function App() {
                   />
                   <button
                     onClick={sendChatMessage}
-                    disabled={!chatInput.trim()}
+                    disabled={!activeRecipient.online || !chatInput.trim()}
                     className="composer-send"
                     aria-label="Kirim pesan"
                   >
@@ -1808,7 +2184,7 @@ export default function App() {
                         <DownloadSimple size={14} weight="bold" />
                         <span>Unduh</span>
                       </button>
-                      <button className="btn-sm danger" onClick={() => handleDeleteFile(file.id)}>
+                      <button className="btn-sm danger" onClick={() => handleDeleteFile(file)}>
                         <Trash size={14} />
                         <span>Hapus</span>
                       </button>
@@ -1816,6 +2192,51 @@ export default function App() {
                   </div>
                 ))
               })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmModal && (
+        <div className="modal-overlay" onClick={() => setConfirmModal(null)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+            <div className="modal-head">
+              <div>
+                <h3 id="confirm-title">
+                  {confirmModal.kind === 'clear-chat' && 'Hapus Semua Pesan'}
+                  {confirmModal.kind === 'clear-all-chats' && 'Hapus Semua Chat'}
+                  {confirmModal.kind === 'clear-history' && 'Hapus Riwayat Transfer'}
+                  {confirmModal.kind === 'delete-file' && 'Hapus Berkas'}
+                </h3>
+                {confirmModal.kind === 'clear-chat' && (
+                  <small>Obrolan dengan {confirmModal.peerName}</small>
+                )}
+                {confirmModal.kind === 'clear-all-chats' && (
+                  <small>{totalChatThreads} obrolan tersimpan</small>
+                )}
+              </div>
+              <button className="modal-close" onClick={() => setConfirmModal(null)} aria-label="Tutup">
+                <X size={16} />
+              </button>
+            </div>
+            <p className="confirm-copy">
+              {confirmModal.kind === 'clear-chat' &&
+                'Semua pesan dan notifikasi di ruang chat ini akan dihapus permanen dari perangkat Anda. Berkas yang sudah diterima tetap aman di Kelola Berkas.'}
+              {confirmModal.kind === 'clear-all-chats' &&
+                'Seluruh riwayat percakapan dari semua kontak akan dihapus permanen dari perangkat ini. Berkas yang sudah diterima tetap tersimpan.'}
+              {confirmModal.kind === 'clear-history' &&
+                'Semua catatan aktivitas pengiriman dan penerimaan terbaru di bilah samping akan dihapus.'}
+              {confirmModal.kind === 'delete-file' &&
+                `Berkas "${confirmModal.name}" akan dihapus permanen dari penyimpanan perangkat ini.`}
+            </p>
+            <div className="modal-actions">
+              <button className="btn-secondary" onClick={() => setConfirmModal(null)}>Batal</button>
+              <button className="btn-danger" onClick={executeConfirmModal}>
+                {confirmModal.kind === 'clear-chat' && 'Hapus Semua Pesan'}
+                {confirmModal.kind === 'clear-all-chats' && 'Hapus Semua Chat'}
+                {confirmModal.kind === 'clear-history' && 'Hapus Riwayat'}
+                {confirmModal.kind === 'delete-file' && 'Hapus Permanen'}
+              </button>
             </div>
           </div>
         </div>
