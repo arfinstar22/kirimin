@@ -2,26 +2,31 @@
 
 ## 1. Ringkasan Produk
 
-**Kirimin** adalah aplikasi berbagi berkas langsung antar perangkat berbasis web (PWA) yang dirancang agar dua pengguna dapat mengirim berkas berbagai ukuran dengan cepat, aman, dan tanpa mengunggah atau menyimpan berkas di server.
+**Kirimin** adalah aplikasi berbagi berkas dan pesan langsung antar perangkat berbasis web (PWA) yang dirancang agar pengguna dapat mengirim berkas berbagai ukuran dengan cepat, aman, dan tanpa menyimpan berkas maupun isi percakapan di server.
 
 ## 2. Tujuan & Prinsip Utama
 
-1. **Zero Server File Storage**: Berkas ditransfer langsung dari browser pengirim ke browser penerima via WebRTC DataChannel (atau diteruskan sementara per potongan pesan WebSocket jika fallback relay dibutuhkan, tanpa pernah disimpan di server).
+1. **Zero Server File & Chat Storage**: Berkas ditransfer langsung dari browser pengirim ke browser penerima via WebRTC DataChannel (atau diteruskan sementara per potongan pesan WebSocket jika fallback relay dibutuhkan, tanpa pernah disimpan di server). Database server (Cloudflare D1) hanya menyimpan metadata ruang privat dan keanggotaan (`rooms`, `room_members`).
 2. **Koneksi Sekali Jadi & Cepat**: Menghindari retry berulang yang lambat dengan mengutamakan koneksi langsung (`host` / `srflx`), menyediakan TURN untuk menembus Symmetric NAT / CGNAT seluler, serta fallback cepat ke relay.
 3. **Throughput Tinggi**: Memaksimalkan kecepatan jaringan lokal (LAN/Wi-Fi hingga puluhan MB/s) dengan streaming burst berbasis backpressure native DataChannel (`bufferedamountlow`) dan chunk ukuran besar.
 4. **Integritas Data & Konfirmasi Akurat**: Transfer baru dinyatakan berhasil setelah penerima memverifikasi ukuran berkas lengkap dan menyimpannya ke IndexedDB.
+5. **Ruang Fleksibel & Aman**: Mendukung **Lobby Publik** (dengan kontrol visibilitas, persetujuan orang asing, dan blokir) serta **Ruang Privat Permanen** berbasis peran (`admin` / `member`).
 
 ## 3. Pengguna & Alur Inti
 
-### 3.1 Autentikasi & Kehadiran
-- Pengguna masuk dengan **Nama** (maks. 32 karakter) dan **PIN** yang divalidasi oleh `POST /login` di Worker.
-- Setelah terautentikasi, client membuka koneksi WebSocket ke `/ws` (`SignalingRoom` Durable Object), mendaftar (`register`), dan menerima daftar pengguna online secara real-time (`users`).
-- Mendukung ganti nama (`rename`), auto-reconnect dengan exponential backoff (1s - 30s), dan `force_logout` lewat endpoint `/reset`.
+### 3.1 Autentikasi, Ruang & Kehadiran
+- Pengguna masuk menggunakan **Clerk** (`@clerk/react`, Google OAuth / Email OTP).
+- Setiap permintaan ke `/turn`, `/rooms*`, dan `/ws` diverifikasi menggunakan **Clerk JWT (RS256/JWKS)** di Worker (`CLERK_ISSUER`), dengan `userId` (`sub`) diikat sebagai identitas kanonik (`clientId`) agar tidak dapat dipalsukan dari client.
+- Tersedia dua mode ruang yang terisolasi per Durable Object `SignalingRoom`:
+  - **Lobby Publik (`public`, `public:2`, `public:3`, maks. 100 pengguna/kanal)**: pengguna dapat beralih kanal, menyalakan/mematikan visibilitas diri (`set-visibility`), menyetujui/menolak permintaan chat atau berkas dari orang asing, serta memblokir pengguna.
+  - **Ruang Privat Permanen (`room:<id>`)**: disimpan permanen di Cloudflare D1 (`kirimin-db`) dengan kode undangan (`?room=<inviteCode>`). Pembuat ruang otomatis menjadi `admin` (dapat menghapus ruang), sedangkan peserta undangan menjadi `member` (dapat keluar dari ruang). Worker memverifikasi keanggotaan D1 sebelum mengizinkan upgrade WebSocket.
+- Koneksi WebSocket mendukung keepalive `ping`/`pong` (interval 25 detik, timeout 10 detik), auto-reconnect dengan exponential backoff (1s - 30s), `rename`, `room_deleted`, dan `force_logout` lewat `/reset`.
 
 ### 3.2 Pemilihan Penerima & Pengiriman Berkas
-- Pengguna dapat memilih penerima dari daftar pengguna online (melalui panel utama drag-and-drop / file picker atau lewat jendela chat).
+- Pengguna dapat memilih kontak yang sedang online di ruang aktif (melalui panel utama drag-and-drop / file picker atau lewat jendela chat).
+- Anggota ruang privat atau kontak dengan riwayat chat tersimpan tetap terlihat saat offline untuk membaca/menghapus riwayat lokal, namun pengiriman berkas dan pesan hanya aktif saat kedua pihak sama-sama online.
 - Mendukung pengiriman banyak berkas sekaligus lewat antrean (`fileQueueRef`) secara terisolasi per `transferId`.
-- Transfer dua arah secara bersamaan antara dua pengguna harus tetap terisolasi per sesi (`sessionKey(from, id)`).
+- Transfer dua arah secara bersamaan antara dua pengguna tetap terisolasi per sesi (`sessionKey(from, id)`).
 
 ### 3.3 Pemilihan Rute Transfer & Fallback
 Urutan prioritas rute untuk setiap transfer:
@@ -48,30 +53,38 @@ Urutan prioritas rute untuk setiap transfer:
 - Pengirim tidak menandai transfer selesai sebelum menerima konfirmasi penyimpanan; jika konfirmasi hilang, status gagal dengan pesan pemeriksaan perangkat penerima.
 - Berkas yang diterima muncul di panel unduhan, daftar notifikasi (badge jumlah belum diunduh), riwayat chat sistem, dan modal **Kelola Berkas** (cari, unduh, hapus).
 
-### 3.6 Chat Real-Time
-- Pesan teks per pasangan pengguna (`chat`, maks. 2000 karakter) dan indikator mengetik (`typing`, timeout 3 detik).
-- Pesan sistem otomatis saat berkas berhasil dikirim atau diterima; seluruh riwayat chat disimpan secara persisten di `localStorage` per pengguna beserta opsi hapus 1 pesan (tombstone ala WhatsApp) dan hapus semua pesan.
+### 3.6 Chat Real-Time & Privasi
+- Pesan teks per pasangan pengguna (`chat`, maks. 2000 karakter) hanya dapat dikirim saat pengirim dan penerima sama-sama online, disertai indikator mengetik (`typing`, timeout 3 detik).
+- Seluruh riwayat chat dan pesan sistem transfer disimpan secara persisten di `localStorage` per pengguna dan ruang (`chatStore.js`).
+- Mendukung hapus 1 pesan (`Hapus untuk Semua` dengan sinkronisasi real-time `chat-delete` menjadi tombstone ala WhatsApp, atau `Hapus untuk Saya`), hapus semua pesan per obrolan, dan hapus seluruh chat.
+- Di mode Publik, pesan/tawaran berkas dari pengguna yang belum disetujui ditahan di banner persetujuan (`Terima` / `Tolak` / `Blokir`), dan pengguna yang diblokir diabaikan sepenuhnya.
 
 ## 4. Arsitektur & Kontrak Teknis
 
 ### 4.1 Frontend (`client/`)
-- React 19 + Vite 8 + Tailwind CSS v4 + `vite-plugin-pwa`.
+- React 19 + Vite 8 + Tailwind CSS v4 + `vite-plugin-pwa` + `@clerk/react`.
 - `simple-peer-light` dengan 2 STUN default (`stun:stun.cloudflare.com:3478`, `stun:stun.l.google.com:19302` - dideduplikasi jika TURN sudah menyertakan `stun.cloudflare.com`) ditambah kredensial TURN dinamis dari `POST /turn`.
 - Pembungkus aman `pc.addIceCandidate` di `FileTransfers.bindPeer` untuk mencegah kegagalan satu kandidat ICE memutus seluruh peer.
+- Persistensi lokal: `fileStore.js` (IndexedDB `kirimin-db` / `received-files`) dan `chatStore.js` (`localStorage` per `userId:roomId`).
 
-### 4.2 Backend (`server/src/index.js`)
-- Cloudflare Worker + Durable Object `SignalingRoom` (single room `'default'`).
+### 4.2 Backend (`server/src/index.js` & `server/schema.sql`)
+- Cloudflare Worker + Durable Object `SignalingRoom` (multi-room: `public`, `public:2..20`, dan `room:<id>`) + Cloudflare D1 (`DB` -> `kirimin-db` dengan tabel `rooms` dan `room_members`).
 - Endpoint HTTP:
   - `GET /health`: health check (`{ ok: true }`).
-  - `POST /login`: verifikasi PIN.
-  - `GET|POST /turn`: menghasilkan kredensial ICE sementara (mendukung Cloudflare Realtime TURN, TURN statis, atau Metered).
-  - `POST /reset`: memutuskan seluruh socket dengan event `force_logout`.
-  - `GET /ws`: upgrade koneksi ke WebSocket menuju Durable Object.
+  - `GET|POST /turn`: menghasilkan kredensial ICE sementara (terproteksi Clerk JWT; mendukung Cloudflare Realtime TURN, TURN statis, atau Metered).
+  - `GET|POST /rooms`: daftar ruang permanen milik pengguna / buat ruang baru (`admin`).
+  - `POST /rooms/join`: gabung ruang via `inviteCode` (`member`).
+  - `GET /rooms/:id/members`: daftar anggota ruang privat.
+  - `POST /rooms/:id/leave`: keluar dari ruang (khusus `member`).
+  - `DELETE /rooms/:id`: hapus ruang permanen (khusus `admin`) beserta broadcast `room_deleted`.
+  - `POST /reset`: memutuskan seluruh socket di ruang terkait dengan event `force_logout`.
+  - `GET /ws`: upgrade koneksi ke WebSocket menuju Durable Object setelah verifikasi Clerk JWT dan cek keanggotaan D1 untuk ruang privat.
 - Batas ukuran pesan WebSocket: `1024 * 1024` karakter (`1 MiB`).
 
 ## 5. Batasan Jaringan & Keamanan yang Diketahui
 
 - **Kecepatan lintas jaringan (`P2P via TURN`)**: Jika perangkat berada di jaringan berbeda dengan Symmetric NAT / CGNAT (mis. seluler 4G/5G), throughput fisik dibatasi oleh bandwidth upload internet pengirim dan kondisi RTT menuju PoP Cloudflare TURN.
 - **Kecepatan jaringan lokal (`P2P Lokal (LAN)`)**: Pada satu Wi-Fi/LAN tanpa AP Isolation, kecepatan dapat mencapai puluhan MB/s.
-- **Autentikasi**: Saat ini menggunakan satu PIN statis pada server (`server/src/index.js`) tanpa sistem akun multi-user atau token sesi server-side.
+- **Ketersediaan Pengiriman**: Karena tidak menyimpan berkas maupun pesan di server, pengiriman berkas dan chat baru hanya berlangsung ketika kedua pengguna sama-sama online.
+- **Mode Clerk**: Lingkungan pengembangan memakai instance Clerk Development (`pk_test_...`); untuk rilis publik skala penuh perlu beralih ke Clerk Production (`pk_live_...`).
 - **Penyimpanan Browser**: Berkas besar tersimpan sementara di memori/array chunks sebelum dijadikan `Blob` dan disimpan ke IndexedDB, sehingga tetap tunduk pada kuota penyimpanan browser/perangkat (`QuotaExceededError`).
