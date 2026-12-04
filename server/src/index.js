@@ -91,13 +91,20 @@ async function authenticateRequest(request, env, queryToken = null) {
   return verifyClerkToken(token, issuer)
 }
 
+function generateInviteCode() {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789'
+  let out = 'ruang-'
+  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)]
+  return out
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
 
     const corsHeaders = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization'
     }
 
@@ -179,6 +186,199 @@ export default {
       }
     }
 
+    if (url.pathname === '/rooms') {
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      if (!authUser?.userId) return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      if (!env.DB) return json({ error: 'Database not configured' }, 503, corsHeaders)
+
+      if (request.method === 'GET') {
+        const { results } = await env.DB.prepare(
+          `SELECT r.id, r.name, r.invite_code AS inviteCode, r.owner_id AS ownerId,
+                  m.role, r.created_at AS createdAt,
+                  (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id = r.id) AS memberCount
+           FROM rooms r
+           JOIN room_members m ON m.room_id = r.id
+           WHERE m.user_id = ?
+           ORDER BY r.created_at DESC`
+        ).bind(authUser.userId).all()
+        return json({ rooms: results || [] }, 200, corsHeaders)
+      }
+
+      if (request.method === 'POST') {
+        const body = await request.json().catch(() => null)
+        const roomName = String(body?.name || '').trim().replace(/[\u0000-\u001F\u007F]/g, '').slice(0, 40)
+        if (!roomName) {
+          return json({ error: 'Nama ruang harus diisi.' }, 400, corsHeaders)
+        }
+        const roomId = crypto.randomUUID()
+        const inviteCode = generateInviteCode()
+        const now = Date.now()
+        const userName = String(authUser.name || body?.userName || 'Pengguna').trim().slice(0, 32) || 'Pengguna'
+
+        await env.DB.batch([
+          env.DB.prepare(
+            'INSERT INTO rooms (id, name, invite_code, owner_id, created_at) VALUES (?, ?, ?, ?, ?)'
+          ).bind(roomId, roomName, inviteCode, authUser.userId, now),
+          env.DB.prepare(
+            'INSERT INTO room_members (room_id, user_id, user_name, role, joined_at) VALUES (?, ?, ?, ?, ?)'
+          ).bind(roomId, authUser.userId, userName, 'admin', now)
+        ])
+
+        return json({
+          room: {
+            id: roomId,
+            name: roomName,
+            inviteCode,
+            ownerId: authUser.userId,
+            role: 'admin',
+            createdAt: now,
+            memberCount: 1
+          }
+        }, 201, corsHeaders)
+      }
+
+      return json({ error: 'Method not allowed' }, 405, corsHeaders)
+    }
+
+    if (url.pathname === '/rooms/join' && request.method === 'POST') {
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      if (!authUser?.userId) return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      if (!env.DB) return json({ error: 'Database not configured' }, 503, corsHeaders)
+
+      const body = await request.json().catch(() => null)
+      const code = String(body?.inviteCode || '').trim().toLowerCase()
+      if (!code) return json({ error: 'Kode undangan harus diisi.' }, 400, corsHeaders)
+
+      const room = await env.DB.prepare(
+        'SELECT id, name, invite_code AS inviteCode, owner_id AS ownerId, created_at AS createdAt FROM rooms WHERE LOWER(invite_code) = ?'
+      ).bind(code).first()
+      if (!room) {
+        return json({ error: 'Kode undangan ruang tidak ditemukan.' }, 404, corsHeaders)
+      }
+
+      const userName = String(authUser.name || body?.userName || 'Pengguna').trim().slice(0, 32) || 'Pengguna'
+      const existing = await env.DB.prepare(
+        'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
+      ).bind(room.id, authUser.userId).first()
+
+      let role = existing?.role
+      if (!existing) {
+        role = 'member'
+        await env.DB.prepare(
+          'INSERT INTO room_members (room_id, user_id, user_name, role, joined_at) VALUES (?, ?, ?, ?, ?)'
+        ).bind(room.id, authUser.userId, userName, role, Date.now()).run()
+      } else {
+        await env.DB.prepare(
+          'UPDATE room_members SET user_name = ? WHERE room_id = ? AND user_id = ?'
+        ).bind(userName, room.id, authUser.userId).run()
+      }
+
+      const countRow = await env.DB.prepare(
+        'SELECT COUNT(*) AS count FROM room_members WHERE room_id = ?'
+      ).bind(room.id).first()
+
+      return json({
+        room: {
+          ...room,
+          role,
+          memberCount: Number(countRow?.count || 1)
+        }
+      }, 200, corsHeaders)
+    }
+
+    const roomMembersMatch = url.pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{3,64})\/members$/)
+    if (roomMembersMatch && request.method === 'GET') {
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      if (!authUser?.userId) return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      if (!env.DB) return json({ error: 'Database not configured' }, 503, corsHeaders)
+
+      const targetRoomId = roomMembersMatch[1]
+      const membership = await env.DB.prepare(
+        'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
+      ).bind(targetRoomId, authUser.userId).first()
+      if (!membership) return json({ error: 'Forbidden' }, 403, corsHeaders)
+
+      const { results } = await env.DB.prepare(
+        `SELECT user_id AS userId, user_name AS userName, role, joined_at AS joinedAt
+         FROM room_members
+         WHERE room_id = ?
+         ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, joined_at ASC`
+      ).bind(targetRoomId).all()
+
+      return json({ members: results || [] }, 200, corsHeaders)
+    }
+
+    const roomLeaveMatch = url.pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{3,64})\/leave$/)
+    if (roomLeaveMatch && request.method === 'POST') {
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      if (!authUser?.userId) return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      if (!env.DB) return json({ error: 'Database not configured' }, 503, corsHeaders)
+
+      const targetRoomId = roomLeaveMatch[1]
+      const membership = await env.DB.prepare(
+        'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
+      ).bind(targetRoomId, authUser.userId).first()
+      if (!membership) return json({ error: 'Bukan anggota ruang.' }, 404, corsHeaders)
+      if (membership.role === 'admin') {
+        return json({ error: 'Admin tidak dapat keluar. Gunakan Hapus Ruang.' }, 400, corsHeaders)
+      }
+
+      await env.DB.prepare(
+        'DELETE FROM room_members WHERE room_id = ? AND user_id = ?'
+      ).bind(targetRoomId, authUser.userId).run()
+      return json({ ok: true }, 200, corsHeaders)
+    }
+
+    const roomDeleteMatch = url.pathname.match(/^\/rooms\/([a-zA-Z0-9_-]{3,64})$/)
+    if (roomDeleteMatch && request.method === 'DELETE') {
+      let authUser = null
+      try {
+        authUser = await authenticateRequest(request, env)
+      } catch {
+        return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      }
+      if (!authUser?.userId) return json({ error: 'Unauthorized' }, 401, corsHeaders)
+      if (!env.DB) return json({ error: 'Database not configured' }, 503, corsHeaders)
+
+      const targetRoomId = roomDeleteMatch[1]
+      const membership = await env.DB.prepare(
+        'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
+      ).bind(targetRoomId, authUser.userId).first()
+      if (!membership || membership.role !== 'admin') {
+        return json({ error: 'Hanya admin yang dapat menghapus ruang.' }, 403, corsHeaders)
+      }
+
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM room_members WHERE room_id = ?').bind(targetRoomId),
+        env.DB.prepare('DELETE FROM rooms WHERE id = ?').bind(targetRoomId)
+      ])
+
+      const doId = env.SIGNALING.idFromName(`room:${targetRoomId}`)
+      await env.SIGNALING.get(doId).fetch(new Request('https://internal/room-deleted', { method: 'POST' }))
+
+      return json({ ok: true, deleted: true }, 200, corsHeaders)
+    }
+
     if (url.pathname === '/reset') {
       if (request.method !== 'POST') {
         return json({ error: 'Method not allowed' }, 405)
@@ -210,6 +410,22 @@ export default {
         return json({ error: 'Unauthorized' }, 401)
       }
 
+      if (roomName !== 'public' && env.DB && authUser?.userId) {
+        const rawRoomId = url.searchParams.get('room')
+        const membership = await env.DB.prepare(
+          'SELECT role FROM room_members WHERE room_id = ? AND user_id = ?'
+        ).bind(rawRoomId, authUser.userId).first()
+        if (!membership) {
+          return json({ error: 'Anda bukan anggota ruang ini.' }, 403)
+        }
+        const qsName = String(authUser.name || url.searchParams.get('name') || '').trim().slice(0, 32)
+        if (qsName) {
+          await env.DB.prepare(
+            'UPDATE room_members SET user_name = ? WHERE room_id = ? AND user_id = ?'
+          ).bind(qsName, rawRoomId, authUser.userId).run()
+        }
+      }
+
       const headers = new Headers(request.headers)
       if (authUser?.userId) headers.set('x-verified-user-id', authUser.userId)
       if (authUser?.name) headers.set('x-verified-user-name', authUser.name)
@@ -230,6 +446,24 @@ export class SignalingRoom {
     this.sockets = new Map()
   }
 
+  closeAllSockets(payload, closeCode, closeReason) {
+    for (const [, user] of this.sockets) {
+      try {
+        if (user.socket.readyState === WebSocket.OPEN) {
+          user.socket.send(JSON.stringify(payload))
+          user.socket.close(closeCode, closeReason)
+        } else if (user.socket.readyState === WebSocket.CONNECTING) {
+          user.socket.close(closeCode, closeReason)
+        }
+      } catch {
+        // socket already closed; ignore safely
+      }
+    }
+    this.users = new Map()
+    this.sockets = new Map()
+    this.broadcastUsers()
+  }
+
   async fetch(request) {
     const url = new URL(request.url)
 
@@ -237,22 +471,16 @@ export class SignalingRoom {
       if (request.method !== 'POST') {
         return json({ error: 'Method not allowed' }, 405)
       }
-      for (const [, user] of this.sockets) {
-        try {
-          if (user.socket.readyState === WebSocket.OPEN) {
-            user.socket.send(JSON.stringify({ type: 'force_logout', reason: 'admin_reset' }))
-            user.socket.close(4001, 'Force logout by admin reset')
-          } else if (user.socket.readyState === WebSocket.CONNECTING) {
-            user.socket.close(4001, 'Force logout by admin reset')
-          }
-        } catch {
-          // socket already closed; ignore safely
-        }
-      }
-      this.users = new Map()
-      this.sockets = new Map()
-      this.broadcastUsers()
+      this.closeAllSockets({ type: 'force_logout', reason: 'admin_reset' }, 4001, 'Force logout by admin reset')
       return json({ ok: true, reset: true })
+    }
+
+    if (url.pathname === '/room-deleted') {
+      if (request.method !== 'POST') {
+        return json({ error: 'Method not allowed' }, 405)
+      }
+      this.closeAllSockets({ type: 'room_deleted' }, 4003, 'Room deleted by admin')
+      return json({ ok: true, deleted: true })
     }
 
     // WebSocket Handshake

@@ -11,6 +11,14 @@
     "CLERK_ISSUER": "https://eternal-baboon-2458.clerk.accounts.dev"
   },
 
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kirimin-db",
+      "database_id": "d36b2a44-48b4-460e-a7da-9f29a1cb2499"
+    }
+  ],
+
   "durable_objects": {
     "bindings": [
       {

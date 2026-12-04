@@ -2155,6 +2155,12 @@ label[tabindex]:focus-visible {
   color: var(--primary-accent);
 }
 
+.room-mini-btn.danger:hover {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border));
+  color: var(--danger);
+}
+
 .toast {
   position: fixed;
   top: 76px;

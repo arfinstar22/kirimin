@@ -55,38 +55,14 @@ import {
 
 const SIGNALING_URL = import.meta.env.VITE_SIGNALING_URL || 'wss://kirimin-signaling.darfinstar.workers.dev/ws'
 const ACTIVE_ROOM_STORAGE_KEY = 'kirimin_active_room'
-const SAVED_ROOMS_PREFIX = 'kirimin_rooms_v1:'
 
 function sanitizeRoomCode(raw) {
   const clean = String(raw || '').trim().replace(/\s+/g, '-')
   return /^[a-zA-Z0-9_-]{3,48}$/.test(clean) ? clean : null
 }
 
-function generateRoomCode() {
-  const chars = 'abcdefghjkmnpqrstuvwxyz23456789'
-  let out = 'ruang-'
-  for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)]
-  return out
-}
-
-function loadSavedRooms(userId) {
-  if (!userId || typeof window === 'undefined') return []
-  try {
-    const raw = localStorage.getItem(`${SAVED_ROOMS_PREFIX}${userId}`)
-    const parsed = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? parsed.filter(r => r && r.code) : []
-  } catch {
-    return []
-  }
-}
-
-function saveSavedRooms(userId, rooms) {
-  if (!userId || typeof window === 'undefined') return
-  try {
-    localStorage.setItem(`${SAVED_ROOMS_PREFIX}${userId}`, JSON.stringify(rooms))
-  } catch {
-    // Ignore storage errors.
-  }
+function getApiBaseUrl() {
+  return SIGNALING_URL.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/?$/i, '')
 }
 
 const formatSize = (bytes) => {
@@ -284,16 +260,17 @@ export default function App() {
 
   const [roomId, setRoomId] = useState(() => {
     if (typeof window === 'undefined') return 'public'
-    const paramRoom = sanitizeRoomCode(new URLSearchParams(window.location.search).get('room'))
-    if (paramRoom) return paramRoom
     const saved = sanitizeRoomCode(localStorage.getItem(ACTIVE_ROOM_STORAGE_KEY))
     return saved || 'public'
   })
-  const [savedRooms, setSavedRooms] = useState([])
+  const [rooms, setRooms] = useState([])
+  const [roomMembers, setRoomMembers] = useState([])
   const [showRoomModal, setShowRoomModal] = useState(false)
+  const [roomModalTab, setRoomModalTab] = useState('create')
   const [roomCodeInput, setRoomCodeInput] = useState('')
   const [roomLabelInput, setRoomLabelInput] = useState('')
   const [roomModalError, setRoomModalError] = useState('')
+  const [roomActionBusy, setRoomActionBusy] = useState(false)
 
   const [users, setUsers] = useState([])
   const [contactQuery, setContactQuery] = useState('')
@@ -644,17 +621,29 @@ export default function App() {
     }
   }, [])
 
+  const apiFetch = useCallback(async (path, { method = 'GET', body } = {}) => {
+    const token = await getToken().catch(() => null)
+    const res = await fetch(`${getApiBaseUrl()}${path}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    })
+    const data = await res.json().catch(() => null)
+    if (!res.ok) {
+      throw new Error(data?.error || `Permintaan gagal (${res.status})`)
+    }
+    return data
+  }, [getToken])
+
   useEffect(() => {
     if (!joined || !user?.id || !chatScopeKey) return
     let active = true
     chatScopeRef.current = chatScopeKey
     clientIdRef.current = user.id || getOrCreateClientId(nameRef.current)
     const loadedConversations = loadConversations(chatScopeKey)
-    const existingRooms = loadSavedRooms(user.id)
-    const nextRooms = (roomId !== 'public' && !existingRooms.some(r => r.code === roomId))
-      ? [{ code: roomId, label: roomId }, ...existingRooms]
-      : existingRooms
-    if (nextRooms !== existingRooms) saveSavedRooms(user.id, nextRooms)
     try {
       localStorage.setItem(ACTIVE_ROOM_STORAGE_KEY, roomId)
     } catch {
@@ -663,13 +652,80 @@ export default function App() {
     queueMicrotask(() => {
       if (!active) return
       setConversations(loadedConversations)
-      setSavedRooms(nextRooms)
       setActivePeerKey(null)
       setTypingUsers({})
       setOpenMsgMenuId(null)
     })
     return () => { active = false }
   }, [joined, user?.id, roomId, chatScopeKey])
+
+  useEffect(() => {
+    if (!joined || !user?.id) return
+    let active = true
+    const syncRooms = async () => {
+      try {
+        const data = await apiFetch('/rooms')
+        if (!active) return
+        let list = Array.isArray(data?.rooms) ? data.rooms : []
+        const paramCode = typeof window !== 'undefined'
+          ? sanitizeRoomCode(new URLSearchParams(window.location.search).get('room'))
+          : null
+
+        if (paramCode && paramCode !== 'public') {
+          const existing = list.find(r => r.id === paramCode || r.inviteCode.toLowerCase() === paramCode.toLowerCase())
+          if (existing) {
+            setRooms(list)
+            setRoomId(existing.id)
+          } else {
+            try {
+              const joinedRes = await apiFetch('/rooms/join', {
+                method: 'POST',
+                body: { inviteCode: paramCode, userName: nameRef.current }
+              })
+              if (!active) return
+              if (joinedRes?.room) {
+                list = [joinedRes.room, ...list.filter(r => r.id !== joinedRes.room.id)]
+                setRooms(list)
+                setRoomId(joinedRes.room.id)
+                setNotify({ type: 'success', message: `Bergabung ke ruang "${joinedRes.room.name}".` })
+              }
+            } catch (err) {
+              if (active) setNotify({ type: 'error', message: err.message })
+              setRooms(list)
+            }
+          }
+          if (typeof window !== 'undefined') {
+            const cleanUrl = new URL(window.location.href)
+            cleanUrl.searchParams.delete('room')
+            window.history.replaceState({}, '', cleanUrl.toString())
+          }
+        } else {
+          setRooms(list)
+          setRoomId(current => (current !== 'public' && !list.some(r => r.id === current) ? 'public' : current))
+        }
+      } catch (err) {
+        if (import.meta.env.DEV) console.warn('[rooms] failed to load:', err?.message || err)
+      }
+    }
+    void syncRooms()
+    return () => { active = false }
+  }, [joined, user?.id, apiFetch])
+
+  useEffect(() => {
+    if (!joined || roomId === 'public') {
+      queueMicrotask(() => setRoomMembers([]))
+      return
+    }
+    let active = true
+    apiFetch(`/rooms/${encodeURIComponent(roomId)}/members`)
+      .then(data => {
+        if (active) setRoomMembers(Array.isArray(data?.members) ? data.members : [])
+      })
+      .catch(() => {
+        if (active) setRoomMembers([])
+      })
+    return () => { active = false }
+  }, [joined, roomId, users.length, apiFetch])
 
   useEffect(() => {
     conversationsRef.current = conversations
@@ -814,6 +870,7 @@ export default function App() {
 
       const wsUrl = new URL(SIGNALING_URL)
       wsUrl.searchParams.set('room', roomId)
+      if (nameRef.current) wsUrl.searchParams.set('name', nameRef.current)
       if (token) wsUrl.searchParams.set('token', token)
 
       console.log('[WS] connecting room:', roomId)
@@ -911,6 +968,12 @@ export default function App() {
         } else if (message.type === 'error') {
           if (import.meta.env.DEV) console.error('[ws] error:', message.message)
           setError(message.message)
+        } else if (message.type === 'room_deleted') {
+          setRooms(prev => prev.filter(r => r.id !== roomId))
+          setRoomId('public')
+          setActivePeerKey(null)
+          setUsers([])
+          setNotify({ type: 'info', message: 'Ruang privat ini telah dihapus oleh admin.' })
         } else if (message.type === 'force_logout') {
           forceLogoutReceivedRef.current = true
           shouldReconnectRef.current = false
@@ -1025,45 +1088,67 @@ export default function App() {
     setUsers([])
     setActivePeerKey(null)
     setOpenMsgMenuId(null)
-    if (typeof window !== 'undefined') {
-      const nextUrl = new URL(window.location.href)
-      if (clean === 'public') nextUrl.searchParams.delete('room')
-      else nextUrl.searchParams.set('room', clean)
-      window.history.replaceState({}, '', nextUrl.toString())
-    }
   }, [roomId, stopTyping])
 
-  const handleJoinOrCreatePrivateRoom = (e) => {
+  const activeRoom = useMemo(() => (
+    roomId === 'public' ? null : rooms.find(r => r.id === roomId) || null
+  ), [rooms, roomId])
+
+  const handleRoomModalSubmit = async (e) => {
     e.preventDefault()
-    const rawCode = roomCodeInput.trim() || generateRoomCode()
-    const cleanCode = sanitizeRoomCode(rawCode)
-    if (!cleanCode || cleanCode === 'public') {
-      setRoomModalError('Kode ruang harus 3-48 karakter (huruf, angka, "-" atau "_").')
-      return
-    }
-    const label = roomLabelInput.trim().slice(0, 32) || cleanCode
-    if (user?.id) {
-      const existing = loadSavedRooms(user.id)
-      const filtered = existing.filter(r => r.code !== cleanCode)
-      const nextRooms = [{ code: cleanCode, label }, ...filtered]
-      saveSavedRooms(user.id, nextRooms)
-      setSavedRooms(nextRooms)
-    }
-    setShowRoomModal(false)
-    setRoomCodeInput('')
-    setRoomLabelInput('')
+    if (roomActionBusy) return
     setRoomModalError('')
-    switchRoom(cleanCode)
-    setNotify({ type: 'success', message: `Masuk ke ruang privat "${label}".` })
+    setRoomActionBusy(true)
+    try {
+      if (roomModalTab === 'create') {
+        const roomName = roomLabelInput.trim()
+        if (!roomName) {
+          setRoomModalError('Nama ruang harus diisi.')
+          return
+        }
+        const data = await apiFetch('/rooms', {
+          method: 'POST',
+          body: { name: roomName, userName: nameRef.current }
+        })
+        if (data?.room) {
+          setRooms(prev => [data.room, ...prev.filter(r => r.id !== data.room.id)])
+          setShowRoomModal(false)
+          setRoomLabelInput('')
+          switchRoom(data.room.id)
+          setNotify({ type: 'success', message: `Ruang "${data.room.name}" dibuat. Kode: ${data.room.inviteCode}` })
+        }
+      } else {
+        const code = roomCodeInput.trim()
+        if (!code) {
+          setRoomModalError('Kode undangan harus diisi.')
+          return
+        }
+        const data = await apiFetch('/rooms/join', {
+          method: 'POST',
+          body: { inviteCode: code, userName: nameRef.current }
+        })
+        if (data?.room) {
+          setRooms(prev => [data.room, ...prev.filter(r => r.id !== data.room.id)])
+          setShowRoomModal(false)
+          setRoomCodeInput('')
+          switchRoom(data.room.id)
+          setNotify({ type: 'success', message: `Berhasil bergabung ke ruang "${data.room.name}".` })
+        }
+      }
+    } catch (err) {
+      setRoomModalError(err.message || 'Gagal memproses ruang.')
+    } finally {
+      setRoomActionBusy(false)
+    }
   }
 
   const handleCopyInviteLink = async () => {
-    if (roomId === 'public') return
+    if (roomId === 'public' || !activeRoom?.inviteCode) return
     const inviteUrl = new URL(window.location.href)
-    inviteUrl.searchParams.set('room', roomId)
+    inviteUrl.searchParams.set('room', activeRoom.inviteCode)
     try {
       await navigator.clipboard.writeText(inviteUrl.toString())
-      setNotify({ type: 'success', message: 'Link undangan ruang privat disalin.' })
+      setNotify({ type: 'success', message: `Link undangan disalin (${activeRoom.inviteCode}).` })
     } catch {
       setNotify({ type: 'error', message: 'Gagal menyalin link undangan.' })
     }
@@ -1156,6 +1241,7 @@ export default function App() {
   }, [addSystemMessage])
 
   const { onlineContacts, offlineContacts, allContacts, activeRecipient } = useMemo(() => {
+    const memberRoleByUserId = new Map(roomMembers.map(m => [m.userId, m.role]))
     const online = users
       .map(u => {
         const peerKey = resolvePeerKey(conversations, u)
@@ -1165,6 +1251,7 @@ export default function App() {
           id: u.id,
           name: u.name,
           clientId: u.clientId || conv?.peerClientId || null,
+          role: u.clientId ? memberRoleByUserId.get(u.clientId) || null : null,
           online: true,
           conv
         }
@@ -1172,16 +1259,41 @@ export default function App() {
       .sort((a, b) => (b.conv?.updatedAt || 0) - (a.conv?.updatedAt || 0) || a.name.localeCompare(b.name))
 
     const onlinePeerKeySet = new Set(online.map(c => c.peerKey))
-    const offline = Object.values(conversations)
-      .filter(conv => !onlinePeerKeySet.has(conv.peerKey) && (conv.messages.length > 0 || conv.peerKey === activePeerKey))
-      .map(conv => ({
-        peerKey: conv.peerKey,
-        id: conv.lastSocketId || null,
-        name: conv.peerName,
-        clientId: conv.peerClientId || null,
-        online: false,
-        conv
-      }))
+    const offlineMap = new Map()
+
+    for (const conv of Object.values(conversations)) {
+      if (onlinePeerKeySet.has(conv.peerKey)) continue
+      if (conv.messages.length > 0 || conv.peerKey === activePeerKey) {
+        offlineMap.set(conv.peerKey, {
+          peerKey: conv.peerKey,
+          id: conv.lastSocketId || null,
+          name: conv.peerName,
+          clientId: conv.peerClientId || null,
+          role: conv.peerClientId ? memberRoleByUserId.get(conv.peerClientId) || null : null,
+          online: false,
+          conv
+        })
+      }
+    }
+
+    if (roomId !== 'public') {
+      for (const m of roomMembers) {
+        if (m.userId === user?.id) continue
+        const pKey = `cid:${m.userId}`
+        if (onlinePeerKeySet.has(pKey) || offlineMap.has(pKey)) continue
+        offlineMap.set(pKey, {
+          peerKey: pKey,
+          id: null,
+          name: m.userName,
+          clientId: m.userId,
+          role: m.role,
+          online: false,
+          conv: conversations[pKey] || null
+        })
+      }
+    }
+
+    const offline = [...offlineMap.values()]
       .sort((a, b) => (b.conv?.updatedAt || 0) - (a.conv?.updatedAt || 0) || a.name.localeCompare(b.name))
 
     const combined = [...online, ...offline]
@@ -1192,7 +1304,7 @@ export default function App() {
       allContacts: combined,
       activeRecipient: active
     }
-  }, [users, conversations, activePeerKey])
+  }, [users, conversations, activePeerKey, roomMembers, roomId, user?.id])
 
   useEffect(() => {
     activeSocketIdRef.current = activeRecipient?.online ? activeRecipient.id : null
@@ -1328,6 +1440,24 @@ export default function App() {
       setNotify({ type: 'success', message: 'Riwayat transfer telah dihapus.' })
     } else if (action.kind === 'delete-file') {
       await executeDeleteFile(action.id)
+    } else if (action.kind === 'delete-room') {
+      try {
+        await apiFetch(`/rooms/${encodeURIComponent(action.roomId)}`, { method: 'DELETE' })
+        setRooms(prev => prev.filter(r => r.id !== action.roomId))
+        switchRoom('public')
+        setNotify({ type: 'success', message: `Ruang "${action.roomName}" berhasil dihapus.` })
+      } catch (err) {
+        setNotify({ type: 'error', message: err.message || 'Gagal menghapus ruang.' })
+      }
+    } else if (action.kind === 'leave-room') {
+      try {
+        await apiFetch(`/rooms/${encodeURIComponent(action.roomId)}/leave`, { method: 'POST' })
+        setRooms(prev => prev.filter(r => r.id !== action.roomId))
+        switchRoom('public')
+        setNotify({ type: 'success', message: `Anda keluar dari ruang "${action.roomName}".` })
+      } catch (err) {
+        setNotify({ type: 'error', message: err.message || 'Gagal keluar dari ruang.' })
+      }
     }
   }
 
@@ -1691,14 +1821,16 @@ export default function App() {
                   className={`room-tab ${roomId !== 'public' ? 'active' : ''}`}
                   onClick={() => {
                     if (roomId === 'public') {
-                      if (savedRooms.length > 0) switchRoom(savedRooms[0].code)
+                      if (rooms.length > 0) switchRoom(rooms[0].id)
                       else {
-                        setRoomCodeInput(generateRoomCode())
+                        setRoomModalTab('create')
+                        setRoomCodeInput('')
                         setRoomLabelInput('')
                         setRoomModalError('')
                         setShowRoomModal(true)
                       }
                     } else {
+                      setRoomModalTab('create')
                       setRoomCodeInput('')
                       setRoomLabelInput('')
                       setRoomModalError('')
@@ -1707,7 +1839,7 @@ export default function App() {
                   }}
                 >
                   <LockSimple size={14} weight="bold" />
-                  <span>{roomId !== 'public' ? `Privat` : 'Ruang Privat'}</span>
+                  <span>{roomId !== 'public' ? 'Privat' : 'Ruang Privat'}</span>
                 </button>
               </div>
 
@@ -1719,14 +1851,11 @@ export default function App() {
                     onChange={(e) => switchRoom(e.target.value)}
                     aria-label="Pilih ruang privat"
                   >
-                    {savedRooms.map(r => (
-                      <option key={r.code} value={r.code}>
-                        {r.label === r.code ? r.code : `${r.label} (${r.code})`}
+                    {rooms.map(r => (
+                      <option key={r.id} value={r.id}>
+                        {r.name}{r.role === 'admin' ? ' · Admin' : ''}
                       </option>
                     ))}
-                    {!savedRooms.some(r => r.code === roomId) && (
-                      <option value={roomId}>{roomId}</option>
-                    )}
                   </select>
                   <button
                     type="button"
@@ -1741,7 +1870,8 @@ export default function App() {
                     type="button"
                     className="room-mini-btn"
                     onClick={() => {
-                      setRoomCodeInput(generateRoomCode())
+                      setRoomModalTab('create')
+                      setRoomCodeInput('')
                       setRoomLabelInput('')
                       setRoomModalError('')
                       setShowRoomModal(true)
@@ -1751,6 +1881,36 @@ export default function App() {
                   >
                     <Plus size={15} weight="bold" />
                   </button>
+                  {activeRoom?.role === 'admin' && (
+                    <button
+                      type="button"
+                      className="room-mini-btn danger"
+                      onClick={() => setConfirmModal({
+                        kind: 'delete-room',
+                        roomId: activeRoom.id,
+                        roomName: activeRoom.name
+                      })}
+                      title="Hapus ruang (Admin)"
+                      aria-label="Hapus ruang privat"
+                    >
+                      <Trash size={15} weight="bold" />
+                    </button>
+                  )}
+                  {activeRoom?.role === 'member' && (
+                    <button
+                      type="button"
+                      className="room-mini-btn danger"
+                      onClick={() => setConfirmModal({
+                        kind: 'leave-room',
+                        roomId: activeRoom.id,
+                        roomName: activeRoom.name
+                      })}
+                      title="Keluar dari ruang"
+                      aria-label="Keluar dari ruang privat"
+                    >
+                      <SignOut size={15} weight="bold" />
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -2381,12 +2541,17 @@ export default function App() {
                   {confirmModal.kind === 'clear-all-chats' && 'Hapus Semua Chat'}
                   {confirmModal.kind === 'clear-history' && 'Hapus Riwayat Transfer'}
                   {confirmModal.kind === 'delete-file' && 'Hapus Berkas'}
+                  {confirmModal.kind === 'delete-room' && 'Hapus Ruang Privat'}
+                  {confirmModal.kind === 'leave-room' && 'Keluar dari Ruang'}
                 </h3>
                 {confirmModal.kind === 'clear-chat' && (
                   <small>Obrolan dengan {confirmModal.peerName}</small>
                 )}
                 {confirmModal.kind === 'clear-all-chats' && (
                   <small>{totalChatThreads} obrolan tersimpan</small>
+                )}
+                {(confirmModal.kind === 'delete-room' || confirmModal.kind === 'leave-room') && (
+                  <small>{confirmModal.roomName}</small>
                 )}
               </div>
               <button className="modal-close" onClick={() => setConfirmModal(null)} aria-label="Tutup">
@@ -2402,6 +2567,10 @@ export default function App() {
                 'Semua catatan aktivitas pengiriman dan penerimaan terbaru di bilah samping akan dihapus.'}
               {confirmModal.kind === 'delete-file' &&
                 `Berkas "${confirmModal.name}" akan dihapus permanen dari penyimpanan perangkat ini.`}
+              {confirmModal.kind === 'delete-room' &&
+                `Ruang "${confirmModal.roomName}" beserta daftar anggotanya akan dihapus permanen untuk semua orang.`}
+              {confirmModal.kind === 'leave-room' &&
+                `Anda akan keluar dari ruang "${confirmModal.roomName}". Anda bisa bergabung lagi nanti lewat kode undangan.`}
             </p>
             <div className="modal-actions">
               <button className="btn-secondary" onClick={() => setConfirmModal(null)}>Batal</button>
@@ -2410,6 +2579,8 @@ export default function App() {
                 {confirmModal.kind === 'clear-all-chats' && 'Hapus Semua Chat'}
                 {confirmModal.kind === 'clear-history' && 'Hapus Riwayat'}
                 {confirmModal.kind === 'delete-file' && 'Hapus Permanen'}
+                {confirmModal.kind === 'delete-room' && 'Hapus Ruang'}
+                {confirmModal.kind === 'leave-room' && 'Keluar Ruang'}
               </button>
             </div>
           </div>
@@ -2421,39 +2592,62 @@ export default function App() {
           <div className="modal-card" onClick={e => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="room-modal-title">
             <div className="modal-head">
               <div>
-                <h3 id="room-modal-title">Ruang Privat</h3>
-                <small>Buat kode ruang baru atau masukkan kode undangan</small>
+                <h3 id="room-modal-title">Ruang Privat Permanen</h3>
+                <small>Buat workspace baru sebagai admin atau gabung via kode undangan</small>
               </div>
               <button className="modal-close" onClick={() => setShowRoomModal(false)} aria-label="Tutup">
                 <X size={16} />
               </button>
             </div>
-            <form onSubmit={handleJoinOrCreatePrivateRoom}>
-              <div className="field-group">
-                <label htmlFor="room-code-input">Kode Ruang</label>
-                <input
-                  id="room-code-input"
-                  autoFocus
-                  value={roomCodeInput}
-                  onChange={e => { setRoomCodeInput(e.target.value); setRoomModalError('') }}
-                  placeholder="Contoh: tim-desain"
-                  maxLength="48"
-                />
-              </div>
-              <div className="field-group" style={{ marginBottom: 0 }}>
-                <label htmlFor="room-label-input">Nama Tampilan Ruang (opsional)</label>
-                <input
-                  id="room-label-input"
-                  value={roomLabelInput}
-                  onChange={e => setRoomLabelInput(e.target.value)}
-                  placeholder="Contoh: Tim Desain"
-                  maxLength="32"
-                />
-                {roomModalError && <span className="transfer-error-text" style={{ marginTop: 4 }}>{roomModalError}</span>}
-              </div>
+            <div className="room-switcher" style={{ marginBottom: 14 }}>
+              <button
+                type="button"
+                className={`room-tab ${roomModalTab === 'create' ? 'active' : ''}`}
+                onClick={() => { setRoomModalTab('create'); setRoomModalError('') }}
+              >
+                Buat Ruang Baru
+              </button>
+              <button
+                type="button"
+                className={`room-tab ${roomModalTab === 'join' ? 'active' : ''}`}
+                onClick={() => { setRoomModalTab('join'); setRoomModalError('') }}
+              >
+                Gabung Kode
+              </button>
+            </div>
+            <form onSubmit={handleRoomModalSubmit}>
+              {roomModalTab === 'create' ? (
+                <div className="field-group" style={{ marginBottom: 0 }}>
+                  <label htmlFor="room-label-input">Nama Ruang</label>
+                  <input
+                    id="room-label-input"
+                    autoFocus
+                    value={roomLabelInput}
+                    onChange={e => { setRoomLabelInput(e.target.value); setRoomModalError('') }}
+                    placeholder="Contoh: Tim Desain / Keluarga"
+                    maxLength="40"
+                  />
+                  {roomModalError && <span className="transfer-error-text" style={{ marginTop: 4 }}>{roomModalError}</span>}
+                </div>
+              ) : (
+                <div className="field-group" style={{ marginBottom: 0 }}>
+                  <label htmlFor="room-code-input">Kode Undangan</label>
+                  <input
+                    id="room-code-input"
+                    autoFocus
+                    value={roomCodeInput}
+                    onChange={e => { setRoomCodeInput(e.target.value); setRoomModalError('') }}
+                    placeholder="Contoh: ruang-k8m4p2"
+                    maxLength="48"
+                  />
+                  {roomModalError && <span className="transfer-error-text" style={{ marginTop: 4 }}>{roomModalError}</span>}
+                </div>
+              )}
               <div className="modal-actions">
                 <button type="button" className="btn-secondary" onClick={() => setShowRoomModal(false)}>Batal</button>
-                <button type="submit" className="btn-primary">Masuk Ruang</button>
+                <button type="submit" className="btn-primary" disabled={roomActionBusy}>
+                  {roomActionBusy ? 'Memproses...' : roomModalTab === 'create' ? 'Buat Ruang' : 'Gabung Ruang'}
+                </button>
               </div>
             </form>
           </div>
